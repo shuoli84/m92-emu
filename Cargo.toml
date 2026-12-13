@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "m92-emu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust Irem M92 arcade emulator core (NEC V33, encrypted V35, uPD71059C PIC, GA21/GA22/GA23 PPU, YM2151, GA20)"
+repository = "https://github.com/shuoli84/m92-emu"
+homepage = "https://github.com/shuoli84/m92-emu"
+readme = "README.md"
+keywords = ["emulator", "arcade", "irem", "m92", "wasm"]
+categories = ["emulators", "wasm", "games"]
+
+[features]
+default = []
+rom-loader = ["dep:crc32fast", "dep:zip"]
+
+[dependencies]
+crc32fast = { version = "1", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }

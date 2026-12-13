@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Test default (zero-dependency core)
+        run: cargo test
+      - name: Test with rom-loader feature
+        run: cargo test --features rom-loader
+      - name: Check wasm32-unknown-unknown (default)
+        run: cargo check --target wasm32-unknown-unknown
+      - name: Check wasm32-unknown-unknown (rom-loader)
+        run: cargo check --target wasm32-unknown-unknown --features rom-loader

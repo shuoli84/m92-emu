@@ -619,10 +619,11 @@ impl M92Core {
             self.preview_sound_active -= 1;
         }
         // Once past power-on self-test (`videocontrol & 0x2000 != 0`), attract/title screens
-        // spend most of each frame spinning on VBLANK; scaling Main CPU clock down to 1/2
-        // keeps 60fps frame pacing while cutting preview capture fuel in half.
+        // spend most of each frame spinning on VBLANK; with calibrated V33 timings, 1/3 clock
+        // (3 MHz) maintains smooth 60fps intro/title pacing while keeping WASM preview capture
+        // comfortably under host fuel budgets.
         let main_hz_override = if (self.hw.video.videocontrol & 0x2000) != 0 {
-            Some(MAIN_CLOCK_HZ / 2)
+            Some(MAIN_CLOCK_HZ / 3)
         } else {
             Some(MAIN_CLOCK_HZ * 2)
         };

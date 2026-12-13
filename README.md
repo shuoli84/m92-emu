@@ -24,6 +24,9 @@
 - `nbbatman.zip` — *Ninja Baseball Bat Man (World)*（《忍者棒球》）
 - `nbbatmanu.zip` — *Ninja Baseball Bat Man (US)*
 - `leaguemn.zip` — *Yakyuu Kakutou League-Man (Japan)*
+- `hook.zip` — *Hook (World)*（《铁钩船长》）
+- `hooku.zip` — *Hook (US)*
+- `hookj.zip` — *Hook (Japan)*
 
 ## 快速上手
 

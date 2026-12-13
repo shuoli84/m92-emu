@@ -326,6 +326,141 @@ static M92_GAMES: &[M92GameSpec] = &[
             RomChunkSpec { crc: 0x735E_6380, names: &["lh534k0k.ic8", "lh534k0k.8"], offset: 0x00_0000, interleave_odd: None },
         ],
     },
+    // Hook (World)
+    M92GameSpec {
+        short_name: "hook",
+        theme_id: "m92-hook",
+        display_name: "街机 · 铁钩船长",
+        label: "铁钩船长",
+        description: "Irem M92 街机卡带主题：《铁钩船长》（Hook World，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀(J+K)，I 连发攻击，5/Tab 投币，1/Enter 开始）",
+        config: M92BoardConfig {
+            banked: false,
+            vram_at_80000: false,
+            sprite_layout2: false,
+            sound_decrypt: SoundDecryptKind::Hook,
+            default_dsw: 0xFFBF,
+        },
+        main_size: 0x10_0000,
+        sound_size: 0x2_0000,
+        gfx1_size: 0x10_0000,
+        gfx2_size: 0x40_0000,
+        samples_size: 0x8_0000,
+        main_chunks: &[
+            RomChunkSpec { crc: 0x1456_7690, names: &["hook_-l0-d.ic38", "h-l0-d.3h"], offset: 0x00000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x4018_9FF6, names: &["hook_-h0-d.ic25", "h-h0-d.3h"], offset: 0x00000, interleave_odd: Some(true) },
+            RomChunkSpec { crc: 0xF991_3731, names: &["hook_-l1-.ic37", "h-l1.rom"], offset: 0x80000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x264B_A1F0, names: &["hook_-h1-.ic24", "h-h1.rom"], offset: 0x80000, interleave_odd: Some(true) },
+        ],
+        sound_chunks: &[
+            RomChunkSpec { crc: 0x10FD_9676, names: &["hook_-sl0-.ic28", "h-sl0.rom"], offset: 0x00000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x86A4_E56E, names: &["hook_-sh0-.ic27", "h-sh0.rom"], offset: 0x00000, interleave_odd: Some(true) },
+        ],
+        gfx1_chunks: &[
+            RomChunkSpec { crc: 0xDEC6_3DCF, names: &["hook_-c0-.ic4", "hook-c0.rom"], offset: 0x00_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0xE4EB_0B92, names: &["hook_-c1-.ic3", "hook-c1.rom"], offset: 0x04_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0xA52B_320B, names: &["hook_-c2-.ic2", "hook-c2.rom"], offset: 0x08_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x7EF6_7731, names: &["hook_-c3-.ic1", "hook-c3.rom"], offset: 0x0C_0000, interleave_odd: None },
+        ],
+        gfx2_chunks: &[
+            RomChunkSpec { crc: 0xCCCE_AC30, names: &["hook_-000-.ic33", "hook-000.rom"], offset: 0x00_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x8AC8_DA67, names: &["hook_-010-.ic34", "hook-010.rom"], offset: 0x10_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x8847_AF9A, names: &["hook_-020-.ic35", "hook-020.rom"], offset: 0x20_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x239E_877E, names: &["hook_-030-.ic36", "hook-030.rom"], offset: 0x30_0000, interleave_odd: None },
+        ],
+        sample_chunks: &[
+            RomChunkSpec { crc: 0x88CD_0212, names: &["hook_-da-.ic11", "hook-da.rom"], offset: 0x00_0000, interleave_odd: None },
+        ],
+    },
+    // Hook (US)
+    M92GameSpec {
+        short_name: "hooku",
+        theme_id: "m92-hook",
+        display_name: "街机 · 铁钩船长 (美版)",
+        label: "铁钩船长",
+        description: "Irem M92 街机卡带主题：《铁钩船长》（Hook US，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀，5/Tab 投币，1/Enter 开始）",
+        config: M92BoardConfig {
+            banked: false,
+            vram_at_80000: false,
+            sprite_layout2: false,
+            sound_decrypt: SoundDecryptKind::Hook,
+            default_dsw: 0xFFBF,
+        },
+        main_size: 0x10_0000,
+        sound_size: 0x2_0000,
+        gfx1_size: 0x10_0000,
+        gfx2_size: 0x40_0000,
+        samples_size: 0x8_0000,
+        main_chunks: &[
+            RomChunkSpec { crc: 0x45E1_94FE, names: &["hook_-l0-c.ic38"], offset: 0x00000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x84CC_239E, names: &["hook_-h0-c.ic25"], offset: 0x00000, interleave_odd: Some(true) },
+            RomChunkSpec { crc: 0xF991_3731, names: &["hook_-l1-.ic37", "h-l1.rom"], offset: 0x80000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x264B_A1F0, names: &["hook_-h1-.ic24", "h-h1.rom"], offset: 0x80000, interleave_odd: Some(true) },
+        ],
+        sound_chunks: &[
+            RomChunkSpec { crc: 0x10FD_9676, names: &["hook_-sl0-.ic28", "h-sl0.rom"], offset: 0x00000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x86A4_E56E, names: &["hook_-sh0-.ic27", "h-sh0.rom"], offset: 0x00000, interleave_odd: Some(true) },
+        ],
+        gfx1_chunks: &[
+            RomChunkSpec { crc: 0xDEC6_3DCF, names: &["hook_-c0-.ic4", "hook-c0.rom"], offset: 0x00_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0xE4EB_0B92, names: &["hook_-c1-.ic3", "hook-c1.rom"], offset: 0x04_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0xA52B_320B, names: &["hook_-c2-.ic2", "hook-c2.rom"], offset: 0x08_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x7EF6_7731, names: &["hook_-c3-.ic1", "hook-c3.rom"], offset: 0x0C_0000, interleave_odd: None },
+        ],
+        gfx2_chunks: &[
+            RomChunkSpec { crc: 0xCCCE_AC30, names: &["hook_-000-.ic33", "hook-000.rom"], offset: 0x00_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x8AC8_DA67, names: &["hook_-010-.ic34", "hook-010.rom"], offset: 0x10_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x8847_AF9A, names: &["hook_-020-.ic35", "hook-020.rom"], offset: 0x20_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x239E_877E, names: &["hook_-030-.ic36", "hook-030.rom"], offset: 0x30_0000, interleave_odd: None },
+        ],
+        sample_chunks: &[
+            RomChunkSpec { crc: 0x88CD_0212, names: &["hook_-da-.ic11", "hook-da.rom"], offset: 0x00_0000, interleave_odd: None },
+        ],
+    },
+    // Hook (Japan)
+    M92GameSpec {
+        short_name: "hookj",
+        theme_id: "m92-hook",
+        display_name: "街机 · 铁钩船长 (日版)",
+        label: "铁钩船长",
+        description: "Irem M92 街机卡带主题：《铁钩船长》（Hook Japan，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀，5/Tab 投币，1/Enter 开始）",
+        config: M92BoardConfig {
+            banked: false,
+            vram_at_80000: false,
+            sprite_layout2: false,
+            sound_decrypt: SoundDecryptKind::Hook,
+            default_dsw: 0xFFBF,
+        },
+        main_size: 0x10_0000,
+        sound_size: 0x2_0000,
+        gfx1_size: 0x10_0000,
+        gfx2_size: 0x40_0000,
+        samples_size: 0x8_0000,
+        main_chunks: &[
+            RomChunkSpec { crc: 0x7F74_33F2, names: &["hook_-l0-g.ic38"], offset: 0x00000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x5964_C886, names: &["hook_-h0-g.ic25"], offset: 0x00000, interleave_odd: Some(true) },
+            RomChunkSpec { crc: 0xF991_3731, names: &["hook_-l1-.ic37", "h-l1.rom"], offset: 0x80000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0x264B_A1F0, names: &["hook_-h1-.ic24", "h-h1.rom"], offset: 0x80000, interleave_odd: Some(true) },
+        ],
+        sound_chunks: &[
+            RomChunkSpec { crc: 0x7637_1DEF, names: &["hook_-sl0-a.ic28"], offset: 0x00000, interleave_odd: Some(false) },
+            RomChunkSpec { crc: 0xBD3D_1F61, names: &["hook_-sh0-a.ic27"], offset: 0x00000, interleave_odd: Some(true) },
+        ],
+        gfx1_chunks: &[
+            RomChunkSpec { crc: 0xDEC6_3DCF, names: &["hook_-c0-.ic4", "hook-c0.rom"], offset: 0x00_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0xE4EB_0B92, names: &["hook_-c1-.ic3", "hook-c1.rom"], offset: 0x04_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0xA52B_320B, names: &["hook_-c2-.ic2", "hook-c2.rom"], offset: 0x08_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x7EF6_7731, names: &["hook_-c3-.ic1", "hook-c3.rom"], offset: 0x0C_0000, interleave_odd: None },
+        ],
+        gfx2_chunks: &[
+            RomChunkSpec { crc: 0xCCCE_AC30, names: &["hook_-000-.ic33", "hook-000.rom"], offset: 0x00_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x8AC8_DA67, names: &["hook_-010-.ic34", "hook-010.rom"], offset: 0x10_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x8847_AF9A, names: &["hook_-020-.ic35", "hook-020.rom"], offset: 0x20_0000, interleave_odd: None },
+            RomChunkSpec { crc: 0x239E_877E, names: &["hook_-030-.ic36", "hook-030.rom"], offset: 0x30_0000, interleave_odd: None },
+        ],
+        sample_chunks: &[
+            RomChunkSpec { crc: 0x88CD_0212, names: &["hook_-da-.ic11", "hook-da.rom"], offset: 0x00_0000, interleave_odd: None },
+        ],
+    },
 ];
 
 #[cfg(feature = "rom-loader")]

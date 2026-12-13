@@ -59,6 +59,13 @@ pub trait NecBus {
     fn ack_irq(&mut self) -> u8 {
         0xFF
     }
+
+    /// Returns `true` if reading `addr` can observe external/hardware side effects
+    /// or asynchronously changing device state (MMIO status registers, latches, etc.).
+    #[inline(always)]
+    fn is_volatile_read(&self, _addr: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -232,10 +239,19 @@ pub struct NecCpu {
 
     /// Remaining cycle budget inside `run_cycles`.
     cycles_left: i32,
+    /// Cycle count at the start of the current instruction (for V35 timer clamping on spin-skip).
+    step_start_cycles: i32,
+    /// Safe idle spin-wait detection state (scoped to a single `run_cycles` slice).
+    spin_dirty: bool,
+    spin_branch_pc: u32,
+    spin_regs: [u8; 24],
+    spin_flags: u16,
     /// Total cycles executed (diagnostics).
     pub total_cycles: u64,
     /// Diagnostic counter for unknown opcodes.
     pub unknown_opcodes: u32,
+    /// Diagnostic counter for fast-forwarded idle spin cycles.
+    pub spin_skipped_cycles: u64,
 }
 
 impl NecCpu {
@@ -292,8 +308,14 @@ impl NecCpu {
             wtc: 0xFFFF,
             idb: 0xFFE00,
             cycles_left: 0,
+            step_start_cycles: 0,
+            spin_dirty: true,
+            spin_branch_pc: u32::MAX,
+            spin_regs: [0; 24],
+            spin_flags: 0,
             total_cycles: 0,
             unknown_opcodes: 0,
+            spin_skipped_cycles: 0,
         };
         cpu.reset();
         cpu
@@ -612,14 +634,20 @@ impl NecCpu {
     fn read_mem_u8(&mut self, bus: &mut impl NecBus, addr: u32) -> u8 {
         let a = addr & 0xF_FFFF;
         if self.is_v35_internal(a) {
-            self.read_v35_ida_u8((a & 0x1FF) as u16)
+            let off = (a & 0x1FF) as u16;
+            if off >= 0x100 {
+                self.spin_dirty = true;
+            }
+            self.read_v35_ida_u8(off)
         } else {
+            self.spin_dirty |= bus.is_volatile_read(a);
             bus.read_byte(a)
         }
     }
 
     #[inline]
     fn write_mem_u8(&mut self, bus: &mut impl NecBus, addr: u32, val: u8) {
+        self.spin_dirty = true;
         let a = addr & 0xF_FFFF;
         if self.is_v35_internal(a) {
             self.write_v35_ida_u8((a & 0x1FF) as u16, val);
@@ -633,6 +661,7 @@ impl NecCpu {
         let a = addr & 0xF_FFFF;
         if self.variant == NecVariant::V35 {
             if (a & 1) == 0 && !self.is_v35_internal(a) && a != 0xFFFFE {
+                self.spin_dirty |= bus.is_volatile_read(a);
                 bus.read_word(a)
             } else {
                 let lo = self.read_mem_u8(bus, a);
@@ -640,12 +669,14 @@ impl NecCpu {
                 u16::from_le_bytes([lo, hi])
             }
         } else {
+            self.spin_dirty |= bus.is_volatile_read(a);
             bus.read_word(a)
         }
     }
 
     #[inline]
     fn write_mem_u16(&mut self, bus: &mut impl NecBus, addr: u32, val: u16) {
+        self.spin_dirty = true;
         let a = addr & 0xF_FFFF;
         if self.variant == NecVariant::V35 {
             if (a & 1) == 0 && !self.is_v35_internal(a) && a != 0xFFFFE {
@@ -671,21 +702,28 @@ impl NecCpu {
         ((u32::from(self.sreg(seg)) << 4).wrapping_add(u32::from(off))) & 0xF_FFFF
     }
 
-    #[inline]
+    #[inline(always)]
     fn fetch_u8(&mut self, bus: &mut impl NecBus) -> u8 {
         let addr = ((u32::from(self.sreg(SEG_CS)) << 4).wrapping_add(u32::from(self.ip))) & 0xF_FFFF;
         self.ip = self.ip.wrapping_add(1);
         bus.read_byte(addr)
     }
 
-    #[inline]
+    #[inline(always)]
     fn fetch_u16(&mut self, bus: &mut impl NecBus) -> u16 {
-        let lo = self.fetch_u8(bus);
-        let hi = self.fetch_u8(bus);
-        u16::from_le_bytes([lo, hi])
+        let cs_base = u32::from(self.sreg(SEG_CS)) << 4;
+        let ip = self.ip;
+        self.ip = ip.wrapping_add(2);
+        if ip != 0xFFFF {
+            bus.read_word(cs_base.wrapping_add(u32::from(ip)) & 0xF_FFFF)
+        } else {
+            let lo = bus.read_byte(cs_base.wrapping_add(0xFFFF) & 0xF_FFFF);
+            let hi = bus.read_byte(cs_base & 0xF_FFFF);
+            u16::from_le_bytes([lo, hi])
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn fetch_op(&mut self, bus: &mut impl NecBus) -> u8 {
         let raw = self.fetch_u8(bus);
         if !self.mf
@@ -983,6 +1021,8 @@ impl NecCpu {
     // ---- Interrupt handling ----
 
     fn take_interrupt(&mut self, bus: &mut impl NecBus, vector: u8, force_mf: Option<bool>) {
+        self.spin_dirty = true;
+        self.spin_branch_pc = u32::MAX;
         let flags = self.compress_flags();
         self.push(bus, flags);
         self.tf = false;
@@ -1001,6 +1041,8 @@ impl NecCpu {
     }
 
     fn take_bankswitch(&mut self, bank_num: u8) {
+        self.spin_dirty = true;
+        self.spin_branch_pc = u32::MAX;
         let flags = self.compress_flags();
         self.tf = false;
         self.if_flag = false;
@@ -1071,6 +1113,8 @@ impl NecCpu {
         if (pending & IRQ_INT) != 0 {
             self.halted = false;
             if self.if_flag {
+                self.spin_dirty = true;
+                self.spin_branch_pc = u32::MAX;
                 let flags = self.compress_flags();
                 self.push(bus, flags);
                 self.tf = false;
@@ -1447,6 +1491,63 @@ impl NecCpu {
         val
     }
 
+    /// Hardware-accurate idle spin-wait accelerator.
+    ///
+    /// Invoked on taken backward branches (`disp < 0`). If the CPU returns to the
+    /// exact same `(CS, branch_end_ip)` with bit-for-bit identical registers and
+    /// flags, and performed ZERO memory writes, ZERO port I/O, ZERO volatile
+    /// MMIO/SFR reads, and ZERO interrupts since the previous visit, the loop is
+    /// provably a deterministic side-effect-free busy-wait that can only exit via
+    /// an external interrupt or V35 internal timer expiry.
+    #[inline]
+    fn on_backward_branch(&mut self, branch_end_ip: u16) {
+        if !self.if_flag || self.no_interrupt || self.tf || (self.pending_irq & self.unmasked_irq) != 0 {
+            self.spin_dirty = true;
+            self.spin_branch_pc = u32::MAX;
+            return;
+        }
+        let branch_pc = (u32::from(self.sreg(SEG_CS)) << 16) | u32::from(branch_end_ip);
+        let base = self.bank_base() + 8;
+        let flags = self.compress_flags();
+        if !self.spin_dirty
+            && branch_pc == self.spin_branch_pc
+            && flags == self.spin_flags
+            && self.internal_ram[base..base + 24] == self.spin_regs
+        {
+            if self.cycles_left > 0 {
+                let mut burn = self.cycles_left;
+                if self.variant == NecVariant::V35 {
+                    let pck = i64::from(self.pck).max(1);
+                    let cur_used = i64::from(self.step_start_cycles - self.cycles_left).max(0) * pck;
+                    let mut min_cyc = i64::from(burn);
+                    for i in 0..4 {
+                        if self.timer_active[i] {
+                            let rem = self.timer_clocks[i] - cur_used;
+                            let c = if rem <= 0 {
+                                0
+                            } else {
+                                (rem + pck - 1) / pck
+                            };
+                            if c < min_cyc {
+                                min_cyc = c;
+                            }
+                        }
+                    }
+                    burn = (min_cyc as i32).max(0);
+                }
+                if burn > 0 {
+                    self.cycles_left -= burn;
+                    self.spin_skipped_cycles = self.spin_skipped_cycles.wrapping_add(burn as u64);
+                }
+            }
+            return;
+        }
+        self.spin_dirty = false;
+        self.spin_branch_pc = branch_pc;
+        self.spin_regs.copy_from_slice(&self.internal_ram[base..base + 24]);
+        self.spin_flags = flags;
+    }
+
     // ---- Main execution entry point ----
 
     /// Runs for at least `cycles` CPU cycles (not crystal clocks).
@@ -1457,6 +1558,8 @@ impl NecCpu {
         }
         self.cycles_left += cycles;
         let start_left = self.cycles_left;
+        self.spin_dirty = true;
+        self.spin_branch_pc = u32::MAX;
 
         while self.cycles_left > 0 {
             if self.halted {
@@ -1475,6 +1578,7 @@ impl NecCpu {
             }
 
             let before_step = self.cycles_left;
+            self.step_start_cycles = before_step;
             let was_no_int = self.no_interrupt;
             self.no_interrupt = false;
 
@@ -1560,6 +1664,7 @@ impl NecCpu {
         match op {
             0x6C => {
                 // INSB
+                self.spin_dirty = true;
                 let v = bus.read_port_byte(self.dx());
                 let dst = self.raw_seg_addr(SEG_ES, self.di());
                 self.write_mem_u8(bus, dst, v);
@@ -1568,6 +1673,7 @@ impl NecCpu {
             }
             0x6D => {
                 // INSW
+                self.spin_dirty = true;
                 let v = bus.read_port_word(self.dx());
                 let dst = self.raw_seg_addr(SEG_ES, self.di());
                 self.write_mem_u16(bus, dst, v);
@@ -1576,6 +1682,7 @@ impl NecCpu {
             }
             0x6E => {
                 // OUTSB
+                self.spin_dirty = true;
                 let src = self.seg_addr(SEG_DS, self.si());
                 let v = self.read_mem_u8(bus, src);
                 bus.write_port_byte(self.dx(), v);
@@ -1584,6 +1691,7 @@ impl NecCpu {
             }
             0x6F => {
                 // OUTSW
+                self.spin_dirty = true;
                 let src = self.seg_addr(SEG_DS, self.si());
                 let v = self.read_mem_u16(bus, src);
                 bus.write_port_word(self.dx(), v);
@@ -1969,7 +2077,8 @@ impl NecCpu {
 
             // Conditional short jumps
             0x70..=0x7F => {
-                let disp = (self.fetch_u8(bus) as i8) as i16 as u16;
+                let disp_i8 = self.fetch_u8(bus) as i8;
+                let branch_end_ip = self.ip;
                 let take = match op & 0x0F {
                     0x0 => self.of,
                     0x1 => !self.of,
@@ -1989,8 +2098,11 @@ impl NecCpu {
                     _ => !self.zf && (self.sf == self.of),
                 };
                 if take {
-                    self.ip = self.ip.wrapping_add(disp);
+                    self.ip = self.ip.wrapping_add(disp_i8 as i16 as u16);
                     self.clk(3, 8);
+                    if disp_i8 < 0 {
+                        self.on_backward_branch(branch_end_ip);
+                    }
                 } else {
                     self.clk(1, 3);
                 }
@@ -2507,32 +2619,40 @@ impl NecCpu {
                 }
             }
             0xE3 => {
-                let disp = (self.fetch_u8(bus) as i8) as i16 as u16;
+                let disp_i8 = self.fetch_u8(bus) as i8;
+                let branch_end_ip = self.ip;
                 if self.cx() == 0 {
-                    self.ip = self.ip.wrapping_add(disp);
+                    self.ip = self.ip.wrapping_add(disp_i8 as i16 as u16);
                     self.clk(5, 8);
+                    if disp_i8 < 0 {
+                        self.on_backward_branch(branch_end_ip);
+                    }
                 } else {
                     self.clk(2, 4);
                 }
             }
             0xE4 => {
+                self.spin_dirty = true;
                 let port = u16::from(self.fetch_u8(bus));
                 let v = bus.read_port_byte(port);
                 self.set_al(v);
                 self.clk(3, 5);
             }
             0xE5 => {
+                self.spin_dirty = true;
                 let port = u16::from(self.fetch_u8(bus));
                 let v = bus.read_port_word(port);
                 self.set_ax(v);
                 self.clk(3, 5);
             }
             0xE6 => {
+                self.spin_dirty = true;
                 let port = u16::from(self.fetch_u8(bus));
                 bus.write_port_byte(port, self.al());
                 self.clk(3, 4);
             }
             0xE7 => {
+                self.spin_dirty = true;
                 let port = u16::from(self.fetch_u8(bus));
                 bus.write_port_word(port, self.ax());
                 self.clk(3, 4);
@@ -2546,8 +2666,12 @@ impl NecCpu {
             }
             0xE9 => {
                 let rel = self.fetch_u16(bus);
+                let branch_end_ip = self.ip;
                 self.ip = self.ip.wrapping_add(rel);
                 self.clk(4, 8);
+                if (rel as i16) < 0 {
+                    self.on_backward_branch(branch_end_ip);
+                }
             }
             0xEA => {
                 let off = self.fetch_u16(bus);
@@ -2557,25 +2681,33 @@ impl NecCpu {
                 self.clk(7, 12);
             }
             0xEB => {
-                let rel = (self.fetch_u8(bus) as i8) as i16 as u16;
-                self.ip = self.ip.wrapping_add(rel);
+                let rel_i8 = self.fetch_u8(bus) as i8;
+                let branch_end_ip = self.ip;
+                self.ip = self.ip.wrapping_add(rel_i8 as i16 as u16);
                 self.clk(4, 6);
+                if rel_i8 < 0 {
+                    self.on_backward_branch(branch_end_ip);
+                }
             }
             0xEC => {
+                self.spin_dirty = true;
                 let v = bus.read_port_byte(self.dx());
                 self.set_al(v);
                 self.clk(3, 5);
             }
             0xED => {
+                self.spin_dirty = true;
                 let v = bus.read_port_word(self.dx());
                 self.set_ax(v);
                 self.clk(3, 5);
             }
             0xEE => {
+                self.spin_dirty = true;
                 bus.write_port_byte(self.dx(), self.al());
                 self.clk(3, 4);
             }
             0xEF => {
+                self.spin_dirty = true;
                 bus.write_port_word(self.dx(), self.ax());
                 self.clk(3, 4);
             }
@@ -3328,5 +3460,72 @@ mod tests {
         cpu.run_cycles(&mut bus, 200);
         assert_eq!(cpu.al(), 0x77);
         assert_eq!(cpu.ispr, 0);
+    }
+
+    #[test]
+    fn spin_wait_skips_pure_ram_wait_and_preserves_delay_and_mmio_polls() {
+        let mut bus = FlatBus::new();
+        bus.mem[0xFFFF0..0xFFFF5].copy_from_slice(&[0xEA, 0x00, 0x01, 0x00, 0x00]);
+        // Vector 0x20 -> 0000:0200 (ISR sets [0x0300] = 1 and returns)
+        bus.mem[0x20 * 4..0x20 * 4 + 4].copy_from_slice(&[0x00, 0x02, 0x00, 0x00]);
+        // 0100:
+        //   MOV SP, 0x1000
+        //   STI
+        //   MOV CX, 10        ; delay loop (mutates CX -> MUST NOT spin-skip!)
+        // delay:
+        //   DEC CX
+        //   JNZ delay
+        // wait_flag:
+        //   TEST BYTE PTR [0x0300], 1 ; pure RAM read spin -> SHOULD spin-skip!
+        //   JZ wait_flag
+        //   MOV AL, 0x99
+        //   HLT
+        let prog = [
+            0xBC, 0x00, 0x10,             // MOV SP, 0x1000
+            0xFB,                         // STI
+            0xB9, 0x0A, 0x00,             // MOV CX, 10
+            0x49,                         // DEC CX
+            0x75, 0xFD,                   // JNZ -3 (delay)
+            0xF6, 0x06, 0x00, 0x03, 0x01, // TEST BYTE PTR [0x0300], 1
+            0x74, 0xF9,                   // JZ -7 (wait_flag)
+            0xB0, 0x99,                   // MOV AL, 0x99
+            0xF4,                         // HLT
+        ];
+        bus.mem[0x0100..0x0100 + prog.len()].copy_from_slice(&prog);
+        let isr = [
+            0xC6, 0x06, 0x00, 0x03, 0x01, // MOV BYTE PTR [0x0300], 1
+            0xCF,                         // IRET
+        ];
+        bus.mem[0x0200..0x0200 + isr.len()].copy_from_slice(&isr);
+
+        let mut cpu = NecCpu::new(NecVariant::V33, None);
+        cpu.run_cycles(&mut bus, 1000);
+        // Delay loop must have completed (CX == 0), and spin-wait must have fast-forwarded!
+        assert_eq!(cpu.cx(), 0);
+        assert!(!cpu.halted);
+        assert!(cpu.spin_skipped_cycles > 800, "expected spin-skip, got {}", cpu.spin_skipped_cycles);
+
+        // Now trigger IRQ -> ISR sets flag -> CPU exits spin-wait and reaches HLT with AL = 0x99!
+        cpu.set_irq_line(true);
+        cpu.run_cycles(&mut bus, 200);
+        assert!(cpu.halted);
+        assert_eq!(cpu.al(), 0x99);
+    }
+
+    #[test]
+    fn spin_wait_does_not_skip_port_poll() {
+        let mut bus = FlatBus::new();
+        bus.mem[0xFFFF0..0xFFFF5].copy_from_slice(&[0xEA, 0x00, 0x01, 0x00, 0x00]);
+        let prog = [
+            0xFB,       // STI
+            0xE4, 0x02, // IN AL, 0x02
+            0xA8, 0x80, // TEST AL, 0x80
+            0x74, 0xFA, // JZ -6
+        ];
+        bus.mem[0x0100..0x0100 + prog.len()].copy_from_slice(&prog);
+
+        let mut cpu = NecCpu::new(NecVariant::V33, None);
+        cpu.run_cycles(&mut bus, 500);
+        assert_eq!(cpu.spin_skipped_cycles, 0, "port polling must never be spin-skipped");
     }
 }

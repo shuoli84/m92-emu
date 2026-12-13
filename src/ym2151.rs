@@ -767,6 +767,17 @@ impl Ym2151 {
         let mut out_r = 0i32;
 
         for ch in 0..8 {
+            // Fast-path: skip channels whose 4 operators are all completely silent (Off).
+            {
+                let ops = &self.channels[ch].ops;
+                if ops[0].eg_state == EgState::Off
+                    && ops[1].eg_state == EgState::Off
+                    && ops[2].eg_state == EgState::Off
+                    && ops[3].eg_state == EgState::Off
+                {
+                    continue;
+                }
+            }
             let kc5 = self.channels[ch].keycode_5bit();
             let pms = usize::from(self.channels[ch].pms);
             let pm_mul = if pms == 0 || self.lfo_pm_val == 0 {

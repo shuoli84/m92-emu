@@ -68,6 +68,8 @@ struct M92Hardware {
     config: M92BoardConfig,
     main_rom: Arc<[u8]>,
     sound_rom: Arc<[u8]>,
+    main_rom_mask: usize,
+    sound_rom_mask: usize,
     main_ram: Vec<u8>,   // 64 KB at 0xE0000..0xEFFFF
     sound_ram: Vec<u8>,  // 16 KB at 0xA0000..0xA3FFF
     main_bank: usize,
@@ -90,14 +92,27 @@ struct M92Hardware {
 
     // DMA completion countdown (in V33 cycles)
     dma_cycles_remaining: i32,
+    dma_triggers: u64,
 }
 
 impl M92Hardware {
     fn new(cart: &PreparedM92Cartridge) -> Self {
+        let main_rom_mask = if cart.main_rom.len().is_power_of_two() {
+            cart.main_rom.len() - 1
+        } else {
+            0
+        };
+        let sound_rom_mask = if cart.sound_rom.len().is_power_of_two() {
+            cart.sound_rom.len() - 1
+        } else {
+            0
+        };
         Self {
             config: cart.config,
             main_rom: Arc::clone(&cart.main_rom),
             sound_rom: Arc::clone(&cart.sound_rom),
+            main_rom_mask,
+            sound_rom_mask,
             main_ram: vec![0u8; 0x1_0000],
             sound_ram: vec![0u8; 0x4000],
             main_bank: 0,
@@ -116,23 +131,52 @@ impl M92Hardware {
             soundlatch2_pending: false,
             sound_reset_req: None,
             dma_cycles_remaining: 0,
+            dma_triggers: 0,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_main_rom(&self, off: usize) -> u8 {
-        if self.main_rom.is_empty() {
-            return 0xFF;
+        if self.main_rom_mask != 0 {
+            self.main_rom[off & self.main_rom_mask]
+        } else if !self.main_rom.is_empty() {
+            self.main_rom[off % self.main_rom.len()]
+        } else {
+            0xFF
         }
-        self.main_rom[off % self.main_rom.len()]
     }
 
-    #[inline]
-    fn read_sound_rom(&self, off: usize) -> u8 {
-        if self.sound_rom.is_empty() {
-            return 0xFF;
+    #[inline(always)]
+    fn read_main_rom_u16(&self, off: usize) -> u16 {
+        if self.main_rom_mask != 0 {
+            let i0 = off & self.main_rom_mask;
+            let i1 = (off + 1) & self.main_rom_mask;
+            u16::from_le_bytes([self.main_rom[i0], self.main_rom[i1]])
+        } else {
+            u16::from_le_bytes([self.read_main_rom(off), self.read_main_rom(off + 1)])
         }
-        self.sound_rom[off % self.sound_rom.len()]
+    }
+
+    #[inline(always)]
+    fn read_sound_rom(&self, off: usize) -> u8 {
+        if self.sound_rom_mask != 0 {
+            self.sound_rom[off & self.sound_rom_mask]
+        } else if !self.sound_rom.is_empty() {
+            self.sound_rom[off % self.sound_rom.len()]
+        } else {
+            0xFF
+        }
+    }
+
+    #[inline(always)]
+    fn read_sound_rom_u16(&self, off: usize) -> u16 {
+        if self.sound_rom_mask != 0 {
+            let i0 = off & self.sound_rom_mask;
+            let i1 = (off + 1) & self.sound_rom_mask;
+            u16::from_le_bytes([self.sound_rom[i0], self.sound_rom[i1]])
+        } else {
+            u16::from_le_bytes([self.read_sound_rom(off), self.read_sound_rom(off + 1)])
+        }
     }
 
     fn read_p1_p2(&self) -> u16 {
@@ -154,6 +198,7 @@ struct MainBus<'a> {
 }
 
 impl<'a> NecBus for MainBus<'a> {
+    #[inline(always)]
     fn read_byte(&mut self, addr: u32) -> u8 {
         let a = (addr & 0xF_FFFF) as usize;
         if self.hw.config.vram_at_80000 {
@@ -199,32 +244,45 @@ impl<'a> NecBus for MainBus<'a> {
         }
     }
 
+    #[inline(always)]
     fn read_word(&mut self, addr: u32) -> u16 {
         let a = (addr & 0xF_FFFF) as usize;
-        if (a & 1) == 0 {
-            if !self.hw.config.vram_at_80000 && (0xD_0000..0xE_0000).contains(&a) {
+        if (0xE_0000..=0xE_FFFE).contains(&a) {
+            let o = a - 0xE_0000;
+            return u16::from_le_bytes([self.hw.main_ram[o], self.hw.main_ram[o + 1]]);
+        }
+        if !self.hw.config.vram_at_80000 {
+            if !self.hw.config.banked && a < 0xB_FFFF {
+                return self.hw.read_main_rom_u16(a);
+            }
+            if self.hw.config.banked {
+                if a < 0x9_FFFF {
+                    return self.hw.read_main_rom_u16(a);
+                }
+                if (0xA_0000..0xB_FFFF).contains(&a) {
+                    let bank_off = 0x8_0000 + (self.hw.main_bank & 3) * 0x2_0000 + (a - 0xA_0000);
+                    return self.hw.read_main_rom_u16(bank_off);
+                }
+            }
+            if (a & 1) == 0 && (0xD_0000..0xE_0000).contains(&a) {
                 return self.hw.video.vram_read_u16(a - 0xD_0000);
             }
-            match a {
-                0xE_0000..=0xE_FFFE => {
-                    let o = a - 0xE_0000;
-                    u16::from_le_bytes([self.hw.main_ram[o], self.hw.main_ram[o + 1]])
-                }
-                0xF_8000..=0xF_87FE => self.hw.video.spriteram_read_word((a - 0xF_8000) >> 1),
-                0xF_8800..=0xF_8FFE => self.hw.video.paletteram_read_word((a - 0xF_8800) >> 1),
-                _ => {
-                    let lo = self.read_byte(addr);
-                    let hi = self.read_byte(addr.wrapping_add(1) & 0xF_FFFF);
-                    u16::from_le_bytes([lo, hi])
-                }
-            }
-        } else {
-            let lo = self.read_byte(addr);
-            let hi = self.read_byte(addr.wrapping_add(1) & 0xF_FFFF);
-            u16::from_le_bytes([lo, hi])
+        } else if a < 0x7_FFFF {
+            return self.hw.read_main_rom_u16(a);
         }
+        if (a & 1) == 0 {
+            match a {
+                0xF_8000..=0xF_87FE => return self.hw.video.spriteram_read_word((a - 0xF_8000) >> 1),
+                0xF_8800..=0xF_8FFE => return self.hw.video.paletteram_read_word((a - 0xF_8800) >> 1),
+                _ => {}
+            }
+        }
+        let lo = self.read_byte(addr);
+        let hi = self.read_byte(addr.wrapping_add(1) & 0xF_FFFF);
+        u16::from_le_bytes([lo, hi])
     }
 
+    #[inline(always)]
     fn write_byte(&mut self, addr: u32, val: u8) {
         let a = (addr & 0xF_FFFF) as usize;
         if self.hw.config.vram_at_80000 && (0x8_0000..0x9_0000).contains(&a) {
@@ -264,6 +322,7 @@ impl<'a> NecBus for MainBus<'a> {
                 };
                 if let Some(cyc) = self.hw.video.dmacontrol_write(off, w, m) {
                     self.hw.dma_cycles_remaining = cyc;
+                    self.hw.dma_triggers = self.hw.dma_triggers.wrapping_add(1);
                     self.hw.pic.set_irq_line(1, false);
                 }
             }
@@ -279,21 +338,22 @@ impl<'a> NecBus for MainBus<'a> {
         }
     }
 
+    #[inline(always)]
     fn write_word(&mut self, addr: u32, val: u16) {
         let a = (addr & 0xF_FFFF) as usize;
+        if (0xE_0000..=0xE_FFFE).contains(&a) {
+            let o = a - 0xE_0000;
+            let [lo, hi] = val.to_le_bytes();
+            self.hw.main_ram[o] = lo;
+            self.hw.main_ram[o + 1] = hi;
+            return;
+        }
         if (a & 1) == 0 {
             if !self.hw.config.vram_at_80000 && (0xD_0000..0xE_0000).contains(&a) {
                 self.hw.video.vram_write_u16(a - 0xD_0000, val);
                 return;
             }
             match a {
-                0xE_0000..=0xE_FFFE => {
-                    let o = a - 0xE_0000;
-                    let [lo, hi] = val.to_le_bytes();
-                    self.hw.main_ram[o] = lo;
-                    self.hw.main_ram[o + 1] = hi;
-                    return;
-                }
                 0xF_8000..=0xF_87FE => {
                     self.hw.video.spriteram_write_word((a - 0xF_8000) >> 1, val, 0xFFFF);
                     return;
@@ -305,6 +365,7 @@ impl<'a> NecBus for MainBus<'a> {
                 0xF_9000..=0xF_900E => {
                     if let Some(cyc) = self.hw.video.dmacontrol_write((a - 0xF_9000) >> 1, val, 0xFFFF) {
                         self.hw.dma_cycles_remaining = cyc;
+                        self.hw.dma_triggers = self.hw.dma_triggers.wrapping_add(1);
                         self.hw.pic.set_irq_line(1, false);
                     }
                     return;
@@ -427,6 +488,12 @@ impl<'a> NecBus for MainBus<'a> {
     fn ack_irq(&mut self) -> u8 {
         self.hw.pic.acknowledge()
     }
+
+    #[inline(always)]
+    fn is_volatile_read(&self, addr: u32) -> bool {
+        let a = addr & 0xF_FFFF;
+        (0xF_0000..0xF_FFF0).contains(&a)
+    }
 }
 
 struct SoundBus<'a> {
@@ -434,6 +501,7 @@ struct SoundBus<'a> {
 }
 
 impl<'a> NecBus for SoundBus<'a> {
+    #[inline(always)]
     fn read_byte(&mut self, addr: u32) -> u8 {
         let a = (addr & 0xF_FFFF) as usize;
         match a {
@@ -449,6 +517,22 @@ impl<'a> NecBus for SoundBus<'a> {
         }
     }
 
+    #[inline(always)]
+    fn read_word(&mut self, addr: u32) -> u16 {
+        let a = (addr & 0xF_FFFF) as usize;
+        if a <= 0x1_FFFE {
+            return self.hw.read_sound_rom_u16(a);
+        }
+        if (0xA_0000..=0xA_3FFE).contains(&a) {
+            let o = a - 0xA_0000;
+            return u16::from_le_bytes([self.hw.sound_ram[o], self.hw.sound_ram[o + 1]]);
+        }
+        let lo = self.read_byte(addr);
+        let hi = self.read_byte(addr.wrapping_add(1) & 0xF_FFFF);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    #[inline(always)]
     fn write_byte(&mut self, addr: u32, val: u8) {
         let a = (addr & 0xF_FFFF) as usize;
         match a {
@@ -476,6 +560,97 @@ impl<'a> NecBus for SoundBus<'a> {
             }
             _ => {}
         }
+    }
+
+    #[inline(always)]
+    fn write_word(&mut self, addr: u32, val: u16) {
+        let a = (addr & 0xF_FFFF) as usize;
+        if (0xA_0000..=0xA_3FFE).contains(&a) {
+            let o = a - 0xA_0000;
+            let [lo, hi] = val.to_le_bytes();
+            self.hw.sound_ram[o] = lo;
+            self.hw.sound_ram[o + 1] = hi;
+            return;
+        }
+        let [lo, hi] = val.to_le_bytes();
+        self.write_byte(addr, lo);
+        self.write_byte(addr.wrapping_add(1) & 0xF_FFFF, hi);
+    }
+
+    #[inline(always)]
+    fn is_volatile_read(&self, addr: u32) -> bool {
+        let a = addr & 0xF_FFFF;
+        (0xA_4000..0xF_0000).contains(&a)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct FrameProfileNs {
+    pub video_ns: u64,
+    pub main_cpu_ns: u64,
+    pub sound_cpu_ns: u64,
+    pub ym2151_ns: u64,
+    pub ga20_ns: u64,
+}
+
+trait FrameProfiler {
+    type Mark: Copy;
+    fn start(&self) -> Self::Mark;
+    fn add_video(&mut self, mark: Self::Mark);
+    fn add_main(&mut self, mark: Self::Mark);
+    fn add_sound(&mut self, mark: Self::Mark);
+    fn add_ym(&mut self, mark: Self::Mark);
+    fn add_ga20(&mut self, mark: Self::Mark);
+}
+
+struct NoProfiler;
+
+impl FrameProfiler for NoProfiler {
+    type Mark = ();
+    #[inline(always)]
+    fn start(&self) {}
+    #[inline(always)]
+    fn add_video(&mut self, (): ()) {}
+    #[inline(always)]
+    fn add_main(&mut self, (): ()) {}
+    #[inline(always)]
+    fn add_sound(&mut self, (): ()) {}
+    #[inline(always)]
+    fn add_ym(&mut self, (): ()) {}
+    #[inline(always)]
+    fn add_ga20(&mut self, (): ()) {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ActiveProfiler<'a>(&'a mut FrameProfileNs);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FrameProfiler for ActiveProfiler<'_> {
+    type Mark = std::time::Instant;
+    #[inline(always)]
+    fn start(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+    #[inline(always)]
+    fn add_video(&mut self, mark: std::time::Instant) {
+        self.0.video_ns += mark.elapsed().as_nanos() as u64;
+    }
+    #[inline(always)]
+    fn add_main(&mut self, mark: std::time::Instant) {
+        self.0.main_cpu_ns += mark.elapsed().as_nanos() as u64;
+    }
+    #[inline(always)]
+    fn add_sound(&mut self, mark: std::time::Instant) {
+        self.0.sound_cpu_ns += mark.elapsed().as_nanos() as u64;
+    }
+    #[inline(always)]
+    fn add_ym(&mut self, mark: std::time::Instant) {
+        self.0.ym2151_ns += mark.elapsed().as_nanos() as u64;
+    }
+    #[inline(always)]
+    fn add_ga20(&mut self, mark: std::time::Instant) {
+        self.0.ga20_ns += mark.elapsed().as_nanos() as u64;
     }
 }
 
@@ -585,6 +760,20 @@ impl M92Core {
         )
     }
 
+    pub fn dma_triggers(&self) -> u64 {
+        self.hw.dma_triggers
+    }
+
+    /// Returns `(main_total_cycles, main_spin_skipped, sound_total_cycles, sound_spin_skipped)`.
+    pub fn cpu_cycle_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.main_cpu.total_cycles,
+            self.main_cpu.spin_skipped_cycles,
+            self.sound_cpu.total_cycles,
+            self.sound_cpu.spin_skipped_cycles,
+        )
+    }
+
     pub fn debug_snapshot(&self) -> DebugSnapshot {
         DebugSnapshot {
             main_pc: self.main_cpu.pc(),
@@ -599,11 +788,28 @@ impl M92Core {
     }
 
     pub fn step_frame(&mut self, scanlines: bool) {
-        self.step_frame_inner(scanlines, true, true, true, None);
+        let mut prof = NoProfiler;
+        self.step_frame_inner(scanlines, true, true, true, None, &mut prof);
+    }
+
+    /// Advances one full hardware frame with audio, skipping scanline pixel rasterization.
+    /// Useful for smooth catch-up frames when the host missed a VSync.
+    pub fn step_frame_skip_video(&mut self) {
+        let mut prof = NoProfiler;
+        self.step_frame_inner(false, false, true, true, None, &mut prof);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn step_frame_profiled(&mut self, scanlines: bool) -> FrameProfileNs {
+        let mut out = FrameProfileNs::default();
+        let mut prof = ActiveProfiler(&mut out);
+        self.step_frame_inner(scanlines, true, true, true, None, &mut prof);
+        out
     }
 
     pub fn step_frame_boot_skip(&mut self) {
-        self.step_frame_inner(false, false, false, true, None);
+        let mut prof = NoProfiler;
+        self.step_frame_inner(false, false, false, true, None, &mut prof);
     }
 
     pub fn step_frame_preview(&mut self, render_video: bool) {
@@ -627,20 +833,22 @@ impl M92Core {
         } else {
             Some(MAIN_CLOCK_HZ * 2)
         };
-        self.step_frame_inner(false, render_video, false, run_sound, main_hz_override);
+        let mut prof = NoProfiler;
+        self.step_frame_inner(false, render_video, false, run_sound, main_hz_override, &mut prof);
         if self.hw.soundlatch_writes != self.last_soundlatch_writes || self.hw.soundlatch_pending {
             self.last_soundlatch_writes = self.hw.soundlatch_writes;
             self.preview_sound_active = 6;
         }
     }
 
-    fn step_frame_inner(
+    fn step_frame_inner<P: FrameProfiler>(
         &mut self,
         scanlines: bool,
         render_video: bool,
         render_audio: bool,
         run_sound_cpu: bool,
         main_hz_override: Option<u64>,
+        prof: &mut P,
     ) {
         let lines_per_sec_num = FRAME_RATE_NUM * (TOTAL_LINES as u64);
         let lines_per_sec_den = FRAME_RATE_DEN;
@@ -654,7 +862,9 @@ impl M92Core {
         for sy in 0..TOTAL_LINES {
             // 1. Render current visible scanline BEFORE any Raster ISR on this line modifies scroll registers.
             if render_video {
+                let m = prof.start();
                 self.hw.video.render_scanline(sy, scanlines);
+                prof.add_video(m);
             }
 
             // 2. Scanline raster IRQ (IR2) & VBLANK IRQ (IR0)
@@ -664,7 +874,8 @@ impl M92Core {
             self.hw.pic.set_irq_line(0, is_vblank);
             self.main_cpu.set_irq_line(self.hw.pic.int_asserted());
 
-            // 3. Advance Main CPU (NEC V33) for 1 scanline (~572 cycles natural / ~858 high)
+            // 3. Advance Main CPU (NEC V33) for 1 scanline
+            let m_main = prof.start();
             self.main_cyc_rem += main_hz * lines_per_sec_den;
             let main_budget = (self.main_cyc_rem / lines_per_sec_num) as i32;
             self.main_cyc_rem %= lines_per_sec_num;
@@ -701,8 +912,11 @@ impl M92Core {
                     }
                 }
             }
+            prof.add_main(m_main);
 
-            // 4. Advance Sound CPU (NEC V35) + YM2151 + GA20 for 1 scanline
+            // 4. Advance Sound CPU (NEC V35) + YM2151 + GA20 for 1 scanline.
+            // Batch Sound CPU execution to once per scanline (splitting mid-line ONLY when
+            // YM2151 asserts a fresh Timer A/B IRQ edge) to avoid 3-4× per-line call overhead.
             if run_sound_cpu {
                 self.sound_xtal_rem += SOUND_XTAL_HZ * lines_per_sec_den;
                 let xtal_ticks = self.sound_xtal_rem / lines_per_sec_num;
@@ -712,34 +926,61 @@ impl M92Core {
                 let ym_steps = (self.ym_sample_rem / lines_per_sec_num) as usize;
                 self.ym_sample_rem %= lines_per_sec_num;
 
-                // Interleave YM2151 timer steps and V35 execution in sub-chunks (~2-4 per line)
-                // so YM2151 Timer A/B IRQs are delivered promptly to V35 INTP0.
-                let sub_steps = ym_steps.max(1);
                 let pck = u64::from(self.sound_cpu.pck_divider());
                 let total_sound_cycles = (xtal_ticks / pck) as i32;
+                let sub_steps = ym_steps.max(1);
                 let base_cyc = total_sound_cycles / (sub_steps as i32);
                 let extra_cyc = total_sound_cycles % (sub_steps as i32);
 
+                let mut prev_ym_irq = self.hw.ym2151.irq_asserted();
+                self.sound_cpu.set_intp_line(0, prev_ym_irq);
+                self.sound_cpu.set_intp_line(1, self.hw.soundlatch_pending);
+                let mut acc_cyc = 0i32;
+
                 for s in 0..sub_steps {
                     if s < ym_steps {
+                        let m_ym = prof.start();
                         if render_audio {
                             self.ym_last = self.hw.ym2151.step_sample();
                         } else {
                             self.hw.ym2151.step_timers_only();
                         }
+                        prof.add_ym(m_ym);
                     }
+                    let ym_irq = self.hw.ym2151.irq_asserted();
+                    let cyc = base_cyc + if (s as i32) < extra_cyc { 1 } else { 0 };
+
+                    if ym_irq && !prev_ym_irq && acc_cyc > 0 && !self.sound_cpu.is_in_reset() {
+                        // Flush accumulated cycles prior to the new YM2151 IRQ edge.
+                        let m_snd = prof.start();
+                        let mut sbus = SoundBus { hw: &mut self.hw };
+                        self.sound_cpu.run_cycles(&mut sbus, acc_cyc);
+                        prof.add_sound(m_snd);
+                        acc_cyc = 0;
+                    }
+                    if ym_irq != prev_ym_irq {
+                        self.sound_cpu.set_intp_line(0, ym_irq);
+                    }
+                    acc_cyc += cyc;
+                    prev_ym_irq = ym_irq;
+                }
+
+                self.sound_cpu.set_intp_line(0, self.hw.ym2151.irq_asserted());
+                self.sound_cpu.set_intp_line(1, self.hw.soundlatch_pending);
+                if acc_cyc > 0 && !self.sound_cpu.is_in_reset() {
+                    let m_snd = prof.start();
+                    let mut sbus = SoundBus { hw: &mut self.hw };
+                    self.sound_cpu.run_cycles(&mut sbus, acc_cyc);
+                    prof.add_sound(m_snd);
+                    // Sync lines after V35 ran so cleared YM2151 IRQ / soundlatch resets the edge detector.
                     self.sound_cpu.set_intp_line(0, self.hw.ym2151.irq_asserted());
                     self.sound_cpu.set_intp_line(1, self.hw.soundlatch_pending);
-                    let cyc = base_cyc + if (s as i32) < extra_cyc { 1 } else { 0 };
-                    if cyc > 0 && !self.sound_cpu.is_in_reset() {
-                        let mut sbus = SoundBus { hw: &mut self.hw };
-                        self.sound_cpu.run_cycles(&mut sbus, cyc);
-                    }
                 }
             }
 
             // 5. Generate host stereo audio samples (44,100 Hz) for this scanline
             if render_audio {
+                let m_ga = prof.start();
                 self.audio_out_rem += u64::from(SAMPLE_RATE) * lines_per_sec_den;
                 let out_samples = (self.audio_out_rem / lines_per_sec_num) as usize;
                 self.audio_out_rem %= lines_per_sec_num;
@@ -754,6 +995,7 @@ impl M92Core {
                     self.audio_buf.push(mix_l);
                     self.audio_buf.push(mix_r);
                 }
+                prof.add_ga20(m_ga);
             } else if run_sound_cpu {
                 self.audio_out_rem += u64::from(SAMPLE_RATE) * lines_per_sec_den;
                 let out_samples = (self.audio_out_rem / lines_per_sec_num) as usize;

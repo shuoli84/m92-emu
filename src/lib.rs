@@ -871,6 +871,74 @@ impl M92Core {
             CpuMode::HighPerformance => MAIN_CLOCK_HZ * 2,
         });
 
+        // Fast scanline-coalesced path for headless preview frames (no video, audio, or sound CPU):
+        // coalesce consecutive scanlines between IRQ edges (VBLANK / Raster IRQ) so NEC V33
+        // spin-wait acceleration skips each idle interval in one slice instead of 262 slices.
+        if !render_video && !run_sound_cpu && !render_audio {
+            let mut sy = 0usize;
+            while sy < TOTAL_LINES {
+                let raster = self.hw.video.raster_irq_position;
+                let is_raster = (sy as i32) == raster;
+                self.hw.pic.set_irq_line(2, is_raster);
+                let is_vblank = sy == VIS_MAX_Y + 1;
+                self.hw.pic.set_irq_line(0, is_vblank);
+                self.main_cpu.set_irq_line(self.hw.pic.int_asserted());
+
+                let next_sy = if is_raster || is_vblank {
+                    sy + 1
+                } else {
+                    let mut stop = TOTAL_LINES;
+                    if sy < VIS_MAX_Y + 1 {
+                        stop = stop.min(VIS_MAX_Y + 1);
+                    }
+                    if raster > sy as i32 && (raster as usize) < stop {
+                        stop = raster as usize;
+                    }
+                    stop
+                };
+                let span = (next_sy - sy) as u64;
+                let m_main = prof.start();
+                self.main_cyc_rem += main_hz * lines_per_sec_den * span;
+                let main_budget = (self.main_cyc_rem / lines_per_sec_num) as i32;
+                self.main_cyc_rem %= lines_per_sec_num;
+
+                let mut remaining = main_budget;
+                while remaining > 0 {
+                    let slice =
+                        if self.hw.dma_cycles_remaining > 0 && self.hw.dma_cycles_remaining < remaining {
+                            self.hw.dma_cycles_remaining
+                        } else {
+                            remaining
+                        };
+                    self.main_cpu.set_irq_line(self.hw.pic.int_asserted());
+                    let used = {
+                        let mut bus = MainBus { hw: &mut self.hw };
+                        self.main_cpu.run_cycles(&mut bus, slice)
+                    };
+                    let step = used.max(1);
+                    remaining -= step;
+
+                    if self.hw.dma_cycles_remaining > 0 {
+                        self.hw.dma_cycles_remaining -= step;
+                        if self.hw.dma_cycles_remaining <= 0 {
+                            self.hw.dma_cycles_remaining = 0;
+                            self.hw.video.dma_idle = true;
+                            self.hw.pic.set_irq_line(1, true);
+                        }
+                    }
+                    if let Some(rst) = self.hw.sound_reset_req.take() {
+                        self.sound_cpu.set_reset_line(rst);
+                        if !rst {
+                            self.preview_sound_active = 24;
+                        }
+                    }
+                }
+                prof.add_main(m_main);
+                sy = next_sy;
+            }
+            return;
+        }
+
         for sy in 0..TOTAL_LINES {
             // 1. Render current visible scanline BEFORE any Raster ISR on this line modifies scroll registers.
             if render_video {

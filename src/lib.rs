@@ -647,7 +647,7 @@ impl M92Core {
         // Exact per-scanline budgets using integer Bresenham accumulators.
         let main_hz = main_hz_override.unwrap_or_else(|| match self.cpu_mode {
             CpuMode::Natural => MAIN_CLOCK_HZ,
-            CpuMode::HighPerformance => (MAIN_CLOCK_HZ * 3) / 2,
+            CpuMode::HighPerformance => MAIN_CLOCK_HZ * 2,
         });
 
         for sy in 0..TOTAL_LINES {

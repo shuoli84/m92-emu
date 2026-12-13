@@ -1046,7 +1046,7 @@ impl NecCpu {
             self.halted = false;
             self.pending_irq &= !IRQ_NMI;
             self.take_interrupt(bus, VEC_NMI, None);
-            self.cycles_left -= 32;
+            self.clk(18, 32);
             return true;
         }
 
@@ -1088,11 +1088,30 @@ impl NecCpu {
                 self.push(bus, ip);
                 self.ip = dest_off;
                 self.set_sreg(SEG_CS, dest_seg);
-                self.cycles_left -= 32;
+                self.clk(18, 32);
                 return true;
             }
         }
         false
+    }
+
+    /// Deducts authentic per-variant instruction clocks (NEC V33 hardwired pipeline vs V35/V30).
+    #[inline(always)]
+    fn clk(&mut self, v33: i32, v35: i32) {
+        self.cycles_left -= if self.variant == NecVariant::V33 { v33 } else { v35 };
+    }
+
+    /// Deducts authentic per-variant clocks for register vs memory ModRM operands.
+    #[inline(always)]
+    fn clk_rm(&mut self, modrm: u8, v33_reg: i32, v33_mem: i32, v35_reg: i32, v35_mem: i32) {
+        let c = if self.variant == NecVariant::V33 {
+            if modrm >= 0xC0 { v33_reg } else { v33_mem }
+        } else if modrm >= 0xC0 {
+            v35_reg
+        } else {
+            v35_mem
+        };
+        self.cycles_left -= c;
     }
 
     // ---- Effective Address decoding ----
@@ -1484,15 +1503,15 @@ impl NecCpu {
         let op = loop {
             let b = self.fetch_op(bus);
             match b {
-                0x26 => { self.seg_override = Some(SEG_ES); self.cycles_left -= 2; }
-                0x2E => { self.seg_override = Some(SEG_CS); self.cycles_left -= 2; }
-                0x36 => { self.seg_override = Some(SEG_SS); self.cycles_left -= 2; }
-                0x3E => { self.seg_override = Some(SEG_DS); self.cycles_left -= 2; }
-                0xF0 => { self.no_interrupt = true; self.cycles_left -= 2; }
-                0x64 => { rep = REP_NC; self.cycles_left -= 2; }
-                0x65 => { rep = REP_C; self.cycles_left -= 2; }
-                0xF2 => { rep = REP_NE; self.cycles_left -= 2; }
-                0xF3 => { rep = REP_E; self.cycles_left -= 2; }
+                0x26 => { self.seg_override = Some(SEG_ES); self.clk(0, 2); }
+                0x2E => { self.seg_override = Some(SEG_CS); self.clk(0, 2); }
+                0x36 => { self.seg_override = Some(SEG_SS); self.clk(0, 2); }
+                0x3E => { self.seg_override = Some(SEG_DS); self.clk(0, 2); }
+                0xF0 => { self.no_interrupt = true; self.clk(1, 2); }
+                0x64 => { rep = REP_NC; self.clk(1, 2); }
+                0x65 => { rep = REP_C; self.clk(1, 2); }
+                0xF2 => { rep = REP_NE; self.clk(1, 2); }
+                0xF3 => { rep = REP_E; self.clk(1, 2); }
                 _ => break b,
             }
         };
@@ -1545,7 +1564,7 @@ impl NecCpu {
                 let dst = self.raw_seg_addr(SEG_ES, self.di());
                 self.write_mem_u8(bus, dst, v);
                 self.set_di(self.di().wrapping_add(delta_b));
-                self.cycles_left -= 8;
+                self.clk(5, 8);
             }
             0x6D => {
                 // INSW
@@ -1553,7 +1572,7 @@ impl NecCpu {
                 let dst = self.raw_seg_addr(SEG_ES, self.di());
                 self.write_mem_u16(bus, dst, v);
                 self.set_di(self.di().wrapping_add(delta_w));
-                self.cycles_left -= 8;
+                self.clk(5, 8);
             }
             0x6E => {
                 // OUTSB
@@ -1561,7 +1580,7 @@ impl NecCpu {
                 let v = self.read_mem_u8(bus, src);
                 bus.write_port_byte(self.dx(), v);
                 self.set_si(self.si().wrapping_add(delta_b));
-                self.cycles_left -= 8;
+                self.clk(5, 8);
             }
             0x6F => {
                 // OUTSW
@@ -1569,7 +1588,7 @@ impl NecCpu {
                 let v = self.read_mem_u16(bus, src);
                 bus.write_port_word(self.dx(), v);
                 self.set_si(self.si().wrapping_add(delta_w));
-                self.cycles_left -= 8;
+                self.clk(5, 8);
             }
             0xA4 => {
                 // MOVSB
@@ -1579,7 +1598,7 @@ impl NecCpu {
                 self.write_mem_u8(bus, dst, v);
                 self.set_si(self.si().wrapping_add(delta_b));
                 self.set_di(self.di().wrapping_add(delta_b));
-                self.cycles_left -= 6;
+                self.clk(4, 6);
             }
             0xA5 => {
                 // MOVSW
@@ -1589,7 +1608,7 @@ impl NecCpu {
                 self.write_mem_u16(bus, dst, v);
                 self.set_si(self.si().wrapping_add(delta_w));
                 self.set_di(self.di().wrapping_add(delta_w));
-                self.cycles_left -= 6;
+                self.clk(4, 6);
             }
             0xA6 => {
                 // CMPSB
@@ -1600,7 +1619,7 @@ impl NecCpu {
                 let _ = self.alu_u8(7, lhs, rhs);
                 self.set_si(self.si().wrapping_add(delta_b));
                 self.set_di(self.di().wrapping_add(delta_b));
-                self.cycles_left -= 12;
+                self.clk(6, 12);
             }
             0xA7 => {
                 // CMPSW
@@ -1611,21 +1630,21 @@ impl NecCpu {
                 let _ = self.alu_u16(7, lhs, rhs);
                 self.set_si(self.si().wrapping_add(delta_w));
                 self.set_di(self.di().wrapping_add(delta_w));
-                self.cycles_left -= 12;
+                self.clk(6, 12);
             }
             0xAA => {
                 // STOSB
                 let dst = self.raw_seg_addr(SEG_ES, self.di());
                 self.write_mem_u8(bus, dst, self.al());
                 self.set_di(self.di().wrapping_add(delta_b));
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xAB => {
                 // STOSW
                 let dst = self.raw_seg_addr(SEG_ES, self.di());
                 self.write_mem_u16(bus, dst, self.ax());
                 self.set_di(self.di().wrapping_add(delta_w));
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xAC => {
                 // LODSB
@@ -1633,7 +1652,7 @@ impl NecCpu {
                 let v = self.read_mem_u8(bus, src);
                 self.set_al(v);
                 self.set_si(self.si().wrapping_add(delta_b));
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xAD => {
                 // LODSW
@@ -1641,7 +1660,7 @@ impl NecCpu {
                 let v = self.read_mem_u16(bus, src);
                 self.set_ax(v);
                 self.set_si(self.si().wrapping_add(delta_w));
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xAE => {
                 // SCASB
@@ -1649,7 +1668,7 @@ impl NecCpu {
                 let rhs = self.read_mem_u8(bus, dst);
                 let _ = self.alu_u8(7, self.al(), rhs);
                 self.set_di(self.di().wrapping_add(delta_b));
-                self.cycles_left -= 6;
+                self.clk(4, 6);
             }
             0xAF => {
                 // SCASW
@@ -1657,7 +1676,7 @@ impl NecCpu {
                 let rhs = self.read_mem_u16(bus, dst);
                 let _ = self.alu_u16(7, self.ax(), rhs);
                 self.set_di(self.di().wrapping_add(delta_w));
-                self.cycles_left -= 6;
+                self.clk(4, 6);
             }
             _ => {}
         }
@@ -1674,8 +1693,10 @@ impl NecCpu {
                 let res = self.alu_u8(alu, dst, src);
                 if alu != 7 {
                     self.put_rm_u8(bus, modrm, ea, res);
+                    self.clk_rm(modrm, 1, 6, 2, 7);
+                } else {
+                    self.clk_rm(modrm, 1, 5, 2, 7);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
             }
             0x01 | 0x09 | 0x11 | 0x19 | 0x21 | 0x29 | 0x31 | 0x39 => {
                 let alu = op >> 3;
@@ -1685,8 +1706,10 @@ impl NecCpu {
                 let res = self.alu_u16(alu, dst, src);
                 if alu != 7 {
                     self.put_rm_u16(bus, modrm, ea, res);
+                    self.clk_rm(modrm, 1, 6, 2, 7);
+                } else {
+                    self.clk_rm(modrm, 1, 5, 2, 7);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
             }
             0x02 | 0x0A | 0x12 | 0x1A | 0x22 | 0x2A | 0x32 | 0x3A => {
                 let alu = op >> 3;
@@ -1698,7 +1721,7 @@ impl NecCpu {
                 if alu != 7 {
                     self.set_breg(reg, res);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 6 };
+                self.clk_rm(modrm, 1, 5, 2, 6);
             }
             0x03 | 0x0B | 0x13 | 0x1B | 0x23 | 0x2B | 0x33 | 0x3B => {
                 let alu = op >> 3;
@@ -1710,7 +1733,7 @@ impl NecCpu {
                 if alu != 7 {
                     self.set_wreg(reg, res);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 6 };
+                self.clk_rm(modrm, 1, 5, 2, 6);
             }
             0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C => {
                 let alu = op >> 3;
@@ -1720,7 +1743,7 @@ impl NecCpu {
                 if alu != 7 {
                     self.set_al(res);
                 }
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
             0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D => {
                 let alu = op >> 3;
@@ -1730,22 +1753,22 @@ impl NecCpu {
                 if alu != 7 {
                     self.set_ax(res);
                 }
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
 
             // Segment PUSH/POP
-            0x06 => { let v = self.sreg(SEG_ES); self.push(bus, v); self.cycles_left -= 4; }
-            0x07 => { let v = self.pop(bus); self.set_sreg(SEG_ES, v); self.cycles_left -= 5; }
-            0x0E => { let v = self.sreg(SEG_CS); self.push(bus, v); self.cycles_left -= 4; }
-            0x16 => { let v = self.sreg(SEG_SS); self.push(bus, v); self.cycles_left -= 4; }
+            0x06 => { let v = self.sreg(SEG_ES); self.push(bus, v); self.clk(3, 4); }
+            0x07 => { let v = self.pop(bus); self.set_sreg(SEG_ES, v); self.clk(4, 5); }
+            0x0E => { let v = self.sreg(SEG_CS); self.push(bus, v); self.clk(3, 4); }
+            0x16 => { let v = self.sreg(SEG_SS); self.push(bus, v); self.clk(3, 4); }
             0x17 => {
                 let v = self.pop(bus);
                 self.set_sreg(SEG_SS, v);
                 self.no_interrupt = true;
-                self.cycles_left -= 5;
+                self.clk(4, 5);
             }
-            0x1E => { let v = self.sreg(SEG_DS); self.push(bus, v); self.cycles_left -= 4; }
-            0x1F => { let v = self.pop(bus); self.set_sreg(SEG_DS, v); self.cycles_left -= 5; }
+            0x1E => { let v = self.sreg(SEG_DS); self.push(bus, v); self.clk(3, 4); }
+            0x1F => { let v = self.pop(bus); self.set_sreg(SEG_DS, v); self.clk(4, 5); }
 
             // 0x0F NEC V33 / V35 extended opcodes
             0x0F => self.exec_0f_prefix(bus),
@@ -1825,7 +1848,7 @@ impl NecCpu {
                 self.af = ((v ^ 1 ^ res) & 0x10) != 0;
                 self.set_szp_u16(res);
                 self.set_wreg(r, res);
-                self.cycles_left -= 2;
+                self.clk(1, 2);
             }
             0x48..=0x4F => {
                 let r = op & 7;
@@ -1835,7 +1858,7 @@ impl NecCpu {
                 self.af = ((v ^ 1 ^ res) & 0x10) != 0;
                 self.set_szp_u16(res);
                 self.set_wreg(r, res);
-                self.cycles_left -= 2;
+                self.clk(1, 2);
             }
 
             // PUSH / POP r16 (Note: PUSH SP pushes decremented SP on 8086/V30/V33/V35)
@@ -1850,12 +1873,12 @@ impl NecCpu {
                     let v = self.wreg(r);
                     self.push(bus, v);
                 }
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0x58..=0x5F => {
                 let v = self.pop(bus);
                 self.set_wreg(op & 7, v);
-                self.cycles_left -= 5;
+                self.clk(4, 5);
             }
 
             // 80186 / NEC extensions 0x60..0x6F
@@ -1911,7 +1934,7 @@ impl NecCpu {
             0x68 => {
                 let imm = self.fetch_u16(bus);
                 self.push(bus, imm);
-                self.cycles_left -= 5;
+                self.clk(3, 5);
             }
             0x69 => {
                 let modrm = self.fetch_u8(bus);
@@ -1923,12 +1946,12 @@ impl NecCpu {
                 self.cf = ov;
                 self.of = ov;
                 self.set_wreg((modrm >> 3) & 7, res);
-                self.cycles_left -= 14;
+                self.clk_rm(modrm, 12, 16, 14, 14);
             }
             0x6A => {
                 let imm = (self.fetch_u8(bus) as i8) as i16 as u16;
                 self.push(bus, imm);
-                self.cycles_left -= 5;
+                self.clk(3, 5);
             }
             0x6B => {
                 let modrm = self.fetch_u8(bus);
@@ -1940,7 +1963,7 @@ impl NecCpu {
                 self.cf = ov;
                 self.of = ov;
                 self.set_wreg((modrm >> 3) & 7, res);
-                self.cycles_left -= 14;
+                self.clk_rm(modrm, 12, 16, 14, 14);
             }
             0x6C..=0x6F => self.exec_string_op(bus, op),
 
@@ -1967,9 +1990,9 @@ impl NecCpu {
                 };
                 if take {
                     self.ip = self.ip.wrapping_add(disp);
-                    self.cycles_left -= 8;
+                    self.clk(3, 8);
                 } else {
-                    self.cycles_left -= 3;
+                    self.clk(1, 3);
                 }
             }
 
@@ -1982,8 +2005,10 @@ impl NecCpu {
                 let res = self.alu_u8(alu, dst, src);
                 if alu != 7 {
                     self.put_rm_u8(bus, modrm, ea, res);
+                    self.clk_rm(modrm, 2, 6, 3, 7);
+                } else {
+                    self.clk_rm(modrm, 2, 5, 3, 7);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 3 } else { 7 };
             }
             0x81 => {
                 let modrm = self.fetch_u8(bus);
@@ -1993,8 +2018,10 @@ impl NecCpu {
                 let res = self.alu_u16(alu, dst, src);
                 if alu != 7 {
                     self.put_rm_u16(bus, modrm, ea, res);
+                    self.clk_rm(modrm, 2, 6, 3, 8);
+                } else {
+                    self.clk_rm(modrm, 2, 5, 3, 8);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 3 } else { 8 };
             }
             0x83 => {
                 let modrm = self.fetch_u8(bus);
@@ -2004,8 +2031,10 @@ impl NecCpu {
                 let res = self.alu_u16(alu, dst, src);
                 if alu != 7 {
                     self.put_rm_u16(bus, modrm, ea, res);
+                    self.clk_rm(modrm, 2, 6, 3, 8);
+                } else {
+                    self.clk_rm(modrm, 2, 5, 3, 8);
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 3 } else { 8 };
             }
 
             // TEST / XCHG / MOV / LEA / POP r/m16
@@ -2014,14 +2043,14 @@ impl NecCpu {
                 let (dst, _) = self.get_rm_u8(bus, modrm);
                 let src = self.breg((modrm >> 3) & 7);
                 let _ = self.alu_u8(4, dst, src);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 6 };
+                self.clk_rm(modrm, 1, 5, 2, 6);
             }
             0x85 => {
                 let modrm = self.fetch_u8(bus);
                 let (dst, _) = self.get_rm_u16(bus, modrm);
                 let src = self.wreg((modrm >> 3) & 7);
                 let _ = self.alu_u16(4, dst, src);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 6 };
+                self.clk_rm(modrm, 1, 5, 2, 6);
             }
             0x86 => {
                 let modrm = self.fetch_u8(bus);
@@ -2030,7 +2059,7 @@ impl NecCpu {
                 let src = self.breg(reg);
                 self.set_breg(reg, dst);
                 self.put_rm_u8(bus, modrm, ea, src);
-                self.cycles_left -= if modrm >= 0xC0 { 3 } else { 8 };
+                self.clk_rm(modrm, 2, 7, 3, 8);
             }
             0x87 => {
                 let modrm = self.fetch_u8(bus);
@@ -2039,18 +2068,18 @@ impl NecCpu {
                 let src = self.wreg(reg);
                 self.set_wreg(reg, dst);
                 self.put_rm_u16(bus, modrm, ea, src);
-                self.cycles_left -= if modrm >= 0xC0 { 3 } else { 8 };
+                self.clk_rm(modrm, 2, 7, 3, 8);
             }
             0x88 => {
                 let modrm = self.fetch_u8(bus);
                 let src = self.breg((modrm >> 3) & 7);
                 if modrm >= 0xC0 {
                     self.set_breg(modrm & 7, src);
-                    self.cycles_left -= 2;
+                    self.clk(1, 2);
                 } else {
                     let (_, _, ea) = self.decode_ea(bus, modrm);
                     self.write_mem_u8(bus, ea, src);
-                    self.cycles_left -= 4;
+                    self.clk(3, 4);
                 }
             }
             0x89 => {
@@ -2058,35 +2087,35 @@ impl NecCpu {
                 let src = self.wreg((modrm >> 3) & 7);
                 if modrm >= 0xC0 {
                     self.set_wreg(modrm & 7, src);
-                    self.cycles_left -= 2;
+                    self.clk(1, 2);
                 } else {
                     let (_, _, ea) = self.decode_ea(bus, modrm);
                     self.write_mem_u16(bus, ea, src);
-                    self.cycles_left -= 4;
+                    self.clk(3, 4);
                 }
             }
             0x8A => {
                 let modrm = self.fetch_u8(bus);
                 let (src, _) = self.get_rm_u8(bus, modrm);
                 self.set_breg((modrm >> 3) & 7, src);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 5 };
+                self.clk_rm(modrm, 1, 4, 2, 5);
             }
             0x8B => {
                 let modrm = self.fetch_u8(bus);
                 let (src, _) = self.get_rm_u16(bus, modrm);
                 self.set_wreg((modrm >> 3) & 7, src);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 5 };
+                self.clk_rm(modrm, 1, 4, 2, 5);
             }
             0x8C => {
                 let modrm = self.fetch_u8(bus);
                 let val = self.sreg((modrm >> 3) & 3);
                 if modrm >= 0xC0 {
                     self.set_wreg(modrm & 7, val);
-                    self.cycles_left -= 2;
+                    self.clk(1, 2);
                 } else {
                     let (_, _, ea) = self.decode_ea(bus, modrm);
                     self.write_mem_u16(bus, ea, val);
-                    self.cycles_left -= 5;
+                    self.clk(3, 5);
                 }
             }
             0x8D => {
@@ -2096,14 +2125,14 @@ impl NecCpu {
                     let (_, off, _) = self.decode_ea(bus, modrm);
                     self.set_wreg((modrm >> 3) & 7, off);
                 }
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
             0x8E => {
                 let modrm = self.fetch_u8(bus);
                 let (src, _) = self.get_rm_u16(bus, modrm);
                 self.set_sreg((modrm >> 3) & 3, src);
                 self.no_interrupt = true;
-                self.cycles_left -= if modrm >= 0xC0 { 3 } else { 6 };
+                self.clk_rm(modrm, 2, 4, 3, 6);
             }
             0x8F => {
                 let modrm = self.fetch_u8(bus);
@@ -2118,24 +2147,24 @@ impl NecCpu {
             }
 
             // NOP & XCHG AX, r16
-            0x90 => { self.cycles_left -= 3; }
+            0x90 => { self.clk(2, 3); }
             0x91..=0x97 => {
                 let r = op & 7;
                 let a = self.ax();
                 let b = self.wreg(r);
                 self.set_ax(b);
                 self.set_wreg(r, a);
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
 
             // CBW / CWD / CALL FAR / WAIT / PUSHF / POPF / SAHF / LAHF
             0x98 => {
                 self.set_ah(if (self.al() & 0x80) != 0 { 0xFF } else { 0x00 });
-                self.cycles_left -= 2;
+                self.clk(1, 2);
             }
             0x99 => {
                 self.set_dx(if (self.ah() & 0x80) != 0 { 0xFFFF } else { 0x0000 });
-                self.cycles_left -= 4;
+                self.clk(2, 4);
             }
             0x9A => {
                 let off = self.fetch_u16(bus);
@@ -2146,28 +2175,28 @@ impl NecCpu {
                 self.push(bus, ip);
                 self.ip = off;
                 self.set_sreg(SEG_CS, seg);
-                self.cycles_left -= 13;
+                self.clk(9, 13);
             }
-            0x9B => { self.cycles_left -= 5; }
+            0x9B => { self.clk(2, 5); }
             0x9C => {
                 let f = self.compress_flags();
                 self.push(bus, f);
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0x9D => {
                 let f = self.pop(bus);
                 self.expand_flags(f);
-                self.cycles_left -= 5;
+                self.clk(4, 5);
             }
             0x9E => {
                 let f = (self.compress_flags() & 0xFF00) | u16::from(self.ah() & 0xD5);
                 self.expand_flags(f);
-                self.cycles_left -= 2;
+                self.clk(1, 2);
             }
             0x9F => {
                 let f = (self.compress_flags() & 0x00FF) as u8;
                 self.set_ah(f);
-                self.cycles_left -= 2;
+                self.clk(1, 2);
             }
 
             // Direct memory MOV & string ops
@@ -2176,49 +2205,49 @@ impl NecCpu {
                 let addr = self.seg_addr(SEG_DS, off);
                 let v = self.read_mem_u8(bus, addr);
                 self.set_al(v);
-                self.cycles_left -= 5;
+                self.clk(4, 5);
             }
             0xA1 => {
                 let off = self.fetch_u16(bus);
                 let addr = self.seg_addr(SEG_DS, off);
                 let v = self.read_mem_u16(bus, addr);
                 self.set_ax(v);
-                self.cycles_left -= 5;
+                self.clk(4, 5);
             }
             0xA2 => {
                 let off = self.fetch_u16(bus);
                 let addr = self.seg_addr(SEG_DS, off);
                 self.write_mem_u8(bus, addr, self.al());
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xA3 => {
                 let off = self.fetch_u16(bus);
                 let addr = self.seg_addr(SEG_DS, off);
                 self.write_mem_u16(bus, addr, self.ax());
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xA4..=0xA7 | 0xAA..=0xAF => self.exec_string_op(bus, op),
             0xA8 => {
                 let imm = self.fetch_u8(bus);
                 let _ = self.alu_u8(4, self.al(), imm);
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
             0xA9 => {
                 let imm = self.fetch_u16(bus);
                 let _ = self.alu_u16(4, self.ax(), imm);
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
 
             // MOV r8/r16, imm
             0xB0..=0xB7 => {
                 let v = self.fetch_u8(bus);
                 self.set_breg(op & 7, v);
-                self.cycles_left -= 2;
+                self.clk(2, 2);
             }
             0xB8..=0xBF => {
                 let v = self.fetch_u16(bus);
                 self.set_wreg(op & 7, v);
-                self.cycles_left -= 3;
+                self.clk(2, 3);
             }
 
             // Shift/rotate imm8, RET, LES, LDS, MOV imm, ENTER, LEAVE, INT, IRET
@@ -2230,7 +2259,8 @@ impl NecCpu {
                 if count != 0 {
                     self.put_rm_u8(bus, modrm, ea, res);
                 }
-                self.cycles_left -= 6 + i32::from(count);
+                let v35 = 6 + i32::from(count);
+                self.clk_rm(modrm, 2, 6, v35, v35);
             }
             0xC1 => {
                 let modrm = self.fetch_u8(bus);
@@ -2240,17 +2270,18 @@ impl NecCpu {
                 if count != 0 {
                     self.put_rm_u16(bus, modrm, ea, res);
                 }
-                self.cycles_left -= 6 + i32::from(count);
+                let v35 = 6 + i32::from(count);
+                self.clk_rm(modrm, 2, 6, v35, v35);
             }
             0xC2 => {
                 let pop_n = self.fetch_u16(bus);
                 self.ip = self.pop(bus);
                 self.set_sp(self.sp().wrapping_add(pop_n));
-                self.cycles_left -= 10;
+                self.clk(6, 10);
             }
             0xC3 => {
                 self.ip = self.pop(bus);
-                self.cycles_left -= 10;
+                self.clk(6, 10);
             }
             0xC4 => {
                 // LES
@@ -2259,7 +2290,7 @@ impl NecCpu {
                 let seg = self.read_mem_u16(bus, ea.wrapping_add(2) & 0xF_FFFF);
                 self.set_wreg((modrm >> 3) & 7, off);
                 self.set_sreg(SEG_ES, seg);
-                self.cycles_left -= 10;
+                self.clk(8, 10);
             }
             0xC5 => {
                 // LDS
@@ -2268,19 +2299,19 @@ impl NecCpu {
                 let seg = self.read_mem_u16(bus, ea.wrapping_add(2) & 0xF_FFFF);
                 self.set_wreg((modrm >> 3) & 7, off);
                 self.set_sreg(SEG_DS, seg);
-                self.cycles_left -= 10;
+                self.clk(8, 10);
             }
             0xC6 => {
                 let modrm = self.fetch_u8(bus);
                 if modrm >= 0xC0 {
                     let imm = self.fetch_u8(bus);
                     self.set_breg(modrm & 7, imm);
-                    self.cycles_left -= 4;
+                    self.clk(2, 4);
                 } else {
                     let (_, _, ea) = self.decode_ea(bus, modrm);
                     let imm = self.fetch_u8(bus);
                     self.write_mem_u8(bus, ea, imm);
-                    self.cycles_left -= 8;
+                    self.clk(4, 8);
                 }
             }
             0xC7 => {
@@ -2288,12 +2319,12 @@ impl NecCpu {
                 if modrm >= 0xC0 {
                     let imm = self.fetch_u16(bus);
                     self.set_wreg(modrm & 7, imm);
-                    self.cycles_left -= 4;
+                    self.clk(2, 4);
                 } else {
                     let (_, _, ea) = self.decode_ea(bus, modrm);
                     let imm = self.fetch_u16(bus);
                     self.write_mem_u16(bus, ea, imm);
-                    self.cycles_left -= 8;
+                    self.clk(4, 8);
                 }
             }
             0xC8 => {
@@ -2331,29 +2362,29 @@ impl NecCpu {
                 let cs = self.pop(bus);
                 self.set_sreg(SEG_CS, cs);
                 self.set_sp(self.sp().wrapping_add(pop_n));
-                self.cycles_left -= 16;
+                self.clk(9, 16);
             }
             0xCB => {
                 self.ip = self.pop(bus);
                 let cs = self.pop(bus);
                 self.set_sreg(SEG_CS, cs);
-                self.cycles_left -= 16;
+                self.clk(9, 16);
             }
             0xCC => {
                 self.take_interrupt(bus, 3, None);
-                self.cycles_left -= 24;
+                self.clk(16, 24);
             }
             0xCD => {
                 let vec = self.fetch_u8(bus);
                 self.take_interrupt(bus, vec, None);
-                self.cycles_left -= 24;
+                self.clk(16, 24);
             }
             0xCE => {
                 if self.of {
                     self.take_interrupt(bus, VEC_BRKV, None);
-                    self.cycles_left -= 26;
+                    self.clk(18, 26);
                 } else {
-                    self.cycles_left -= 3;
+                    self.clk(2, 3);
                 }
             }
             0xCF => {
@@ -2363,7 +2394,7 @@ impl NecCpu {
                 self.set_sreg(SEG_CS, cs);
                 let f = self.pop(bus);
                 self.expand_flags(f);
-                self.cycles_left -= 19;
+                self.clk(12, 19);
             }
 
             // Shift/rotate by 1 or CL, AAM/AAD/SALC/XLAT/FPO
@@ -2372,14 +2403,14 @@ impl NecCpu {
                 let (val, ea) = self.get_rm_u8(bus, modrm);
                 let res = self.shift_rotate_u8((modrm >> 3) & 7, val, 1, true);
                 self.put_rm_u8(bus, modrm, ea, res);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
+                self.clk_rm(modrm, 1, 6, 2, 7);
             }
             0xD1 => {
                 let modrm = self.fetch_u8(bus);
                 let (val, ea) = self.get_rm_u16(bus, modrm);
                 let res = self.shift_rotate_u16((modrm >> 3) & 7, val, 1, true);
                 self.put_rm_u16(bus, modrm, ea, res);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
+                self.clk_rm(modrm, 1, 6, 2, 7);
             }
             0xD2 => {
                 let modrm = self.fetch_u8(bus);
@@ -2389,7 +2420,8 @@ impl NecCpu {
                 if count != 0 {
                     self.put_rm_u8(bus, modrm, ea, res);
                 }
-                self.cycles_left -= 6 + i32::from(count);
+                let v35 = 6 + i32::from(count);
+                self.clk_rm(modrm, 2, 6, v35, v35);
             }
             0xD3 => {
                 let modrm = self.fetch_u8(bus);
@@ -2399,7 +2431,8 @@ impl NecCpu {
                 if count != 0 {
                     self.put_rm_u16(bus, modrm, ea, res);
                 }
-                self.cycles_left -= 6 + i32::from(count);
+                let v35 = 6 + i32::from(count);
+                self.clk_rm(modrm, 2, 6, v35, v35);
             }
             0xD4 => {
                 // AAM
@@ -2446,9 +2479,9 @@ impl NecCpu {
                 self.set_cx(cx);
                 if !self.zf && cx != 0 {
                     self.ip = self.ip.wrapping_add(disp);
-                    self.cycles_left -= 8;
+                    self.clk(5, 8);
                 } else {
-                    self.cycles_left -= 4;
+                    self.clk(2, 4);
                 }
             }
             0xE1 => {
@@ -2457,9 +2490,9 @@ impl NecCpu {
                 self.set_cx(cx);
                 if self.zf && cx != 0 {
                     self.ip = self.ip.wrapping_add(disp);
-                    self.cycles_left -= 8;
+                    self.clk(5, 8);
                 } else {
-                    self.cycles_left -= 4;
+                    self.clk(2, 4);
                 }
             }
             0xE2 => {
@@ -2468,83 +2501,83 @@ impl NecCpu {
                 self.set_cx(cx);
                 if cx != 0 {
                     self.ip = self.ip.wrapping_add(disp);
-                    self.cycles_left -= 8;
+                    self.clk(5, 8);
                 } else {
-                    self.cycles_left -= 4;
+                    self.clk(2, 4);
                 }
             }
             0xE3 => {
                 let disp = (self.fetch_u8(bus) as i8) as i16 as u16;
                 if self.cx() == 0 {
                     self.ip = self.ip.wrapping_add(disp);
-                    self.cycles_left -= 8;
+                    self.clk(5, 8);
                 } else {
-                    self.cycles_left -= 4;
+                    self.clk(2, 4);
                 }
             }
             0xE4 => {
                 let port = u16::from(self.fetch_u8(bus));
                 let v = bus.read_port_byte(port);
                 self.set_al(v);
-                self.cycles_left -= 5;
+                self.clk(3, 5);
             }
             0xE5 => {
                 let port = u16::from(self.fetch_u8(bus));
                 let v = bus.read_port_word(port);
                 self.set_ax(v);
-                self.cycles_left -= 5;
+                self.clk(3, 5);
             }
             0xE6 => {
                 let port = u16::from(self.fetch_u8(bus));
                 bus.write_port_byte(port, self.al());
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xE7 => {
                 let port = u16::from(self.fetch_u8(bus));
                 bus.write_port_word(port, self.ax());
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xE8 => {
                 let rel = self.fetch_u16(bus);
                 let ret = self.ip;
                 self.push(bus, ret);
                 self.ip = self.ip.wrapping_add(rel);
-                self.cycles_left -= 12;
+                self.clk(6, 12);
             }
             0xE9 => {
                 let rel = self.fetch_u16(bus);
                 self.ip = self.ip.wrapping_add(rel);
-                self.cycles_left -= 8;
+                self.clk(4, 8);
             }
             0xEA => {
                 let off = self.fetch_u16(bus);
                 let seg = self.fetch_u16(bus);
                 self.ip = off;
                 self.set_sreg(SEG_CS, seg);
-                self.cycles_left -= 12;
+                self.clk(7, 12);
             }
             0xEB => {
                 let rel = (self.fetch_u8(bus) as i8) as i16 as u16;
                 self.ip = self.ip.wrapping_add(rel);
-                self.cycles_left -= 6;
+                self.clk(4, 6);
             }
             0xEC => {
                 let v = bus.read_port_byte(self.dx());
                 self.set_al(v);
-                self.cycles_left -= 5;
+                self.clk(3, 5);
             }
             0xED => {
                 let v = bus.read_port_word(self.dx());
                 self.set_ax(v);
-                self.cycles_left -= 5;
+                self.clk(3, 5);
             }
             0xEE => {
                 bus.write_port_byte(self.dx(), self.al());
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
             0xEF => {
                 bus.write_port_word(self.dx(), self.ax());
-                self.cycles_left -= 4;
+                self.clk(3, 4);
             }
 
             // BRKS / HLT / Flag ops / Group 3, 4, 5
@@ -2590,7 +2623,7 @@ impl NecCpu {
                         self.unknown_opcodes = self.unknown_opcodes.saturating_add(1);
                     }
                 }
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
+                self.clk_rm(modrm, 1, 6, 2, 7);
             }
             0xFF => {
                 let modrm = self.fetch_u8(bus);
@@ -2602,7 +2635,7 @@ impl NecCpu {
                         self.af = ((val ^ 1 ^ res) & 0x10) != 0;
                         self.set_szp_u16(res);
                         self.put_rm_u16(bus, modrm, ea, res);
-                        self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
+                        self.clk_rm(modrm, 1, 6, 2, 7);
                     }
                     1 => {
                         let res = val.wrapping_sub(1);
@@ -2610,14 +2643,14 @@ impl NecCpu {
                         self.af = ((val ^ 1 ^ res) & 0x10) != 0;
                         self.set_szp_u16(res);
                         self.put_rm_u16(bus, modrm, ea, res);
-                        self.cycles_left -= if modrm >= 0xC0 { 2 } else { 7 };
+                        self.clk_rm(modrm, 1, 6, 2, 7);
                     }
                     2 => {
                         // CALL r/m16
                         let ret = self.ip;
                         self.push(bus, ret);
                         self.ip = val;
-                        self.cycles_left -= 16;
+                        self.clk(7, 16);
                     }
                     3 => {
                         // CALL FAR m16:16
@@ -2628,19 +2661,19 @@ impl NecCpu {
                         self.push(bus, ret);
                         self.ip = val;
                         self.set_sreg(SEG_CS, seg);
-                        self.cycles_left -= 26;
+                        self.clk(12, 26);
                     }
                     4 => {
                         // JMP r/m16
                         self.ip = val;
-                        self.cycles_left -= 13;
+                        self.clk(5, 13);
                     }
                     5 => {
                         // JMP FAR m16:16
                         let seg = self.read_mem_u16(bus, ea.wrapping_add(2) & 0xF_FFFF);
                         self.ip = val;
                         self.set_sreg(SEG_CS, seg);
-                        self.cycles_left -= 15;
+                        self.clk(9, 15);
                     }
                     6 | 7 => {
                         // PUSH r/m16
@@ -2652,7 +2685,7 @@ impl NecCpu {
                         } else {
                             self.push(bus, val);
                         }
-                        self.cycles_left -= 4;
+                        self.clk(4, 4);
                     }
                     _ => {}
                 }
@@ -2671,16 +2704,16 @@ impl NecCpu {
             0 | 1 => {
                 let imm = self.fetch_u8(bus);
                 let _ = self.alu_u8(4, tmp, imm);
-                self.cycles_left -= if modrm >= 0xC0 { 4 } else { 11 };
+                self.clk_rm(modrm, 2, 6, 4, 11);
             }
             2 => {
                 self.put_rm_u8(bus, modrm, ea, !tmp);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 14 };
+                self.clk_rm(modrm, 2, 6, 2, 14);
             }
             3 => {
                 let res = self.alu_u8(5, 0, tmp);
                 self.put_rm_u8(bus, modrm, ea, res);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 14 };
+                self.clk_rm(modrm, 2, 6, 2, 14);
             }
             4 => {
                 // MUL r/m8
@@ -2689,7 +2722,7 @@ impl NecCpu {
                 let ov = (res >> 8) != 0;
                 self.cf = ov;
                 self.of = ov;
-                self.cycles_left -= 12;
+                self.clk_rm(modrm, 8, 12, 12, 12);
             }
             5 => {
                 // IMUL r/m8
@@ -2698,7 +2731,7 @@ impl NecCpu {
                 let ov = res != i16::from((res as u8) as i8);
                 self.cf = ov;
                 self.of = ov;
-                self.cycles_left -= 12;
+                self.clk_rm(modrm, 8, 12, 12, 12);
             }
             6 => {
                 // DIV r/m8
@@ -2720,7 +2753,7 @@ impl NecCpu {
                         self.set_ah(r as u8);
                     }
                 }
-                self.cycles_left -= 15;
+                self.clk_rm(modrm, 11, 15, 15, 15);
             }
             _ => {
                 // IDIV r/m8
@@ -2742,7 +2775,7 @@ impl NecCpu {
                         self.set_ah(r as i8 as u8);
                     }
                 }
-                self.cycles_left -= 20;
+                self.clk_rm(modrm, 17, 20, 20, 20);
             }
         }
     }
@@ -2754,16 +2787,16 @@ impl NecCpu {
             0 | 1 => {
                 let imm = self.fetch_u16(bus);
                 let _ = self.alu_u16(4, tmp, imm);
-                self.cycles_left -= if modrm >= 0xC0 { 4 } else { 11 };
+                self.clk_rm(modrm, 2, 6, 4, 11);
             }
             2 => {
                 self.put_rm_u16(bus, modrm, ea, !tmp);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 16 };
+                self.clk_rm(modrm, 2, 6, 2, 16);
             }
             3 => {
                 let res = self.alu_u16(5, 0, tmp);
                 self.put_rm_u16(bus, modrm, ea, res);
-                self.cycles_left -= if modrm >= 0xC0 { 2 } else { 16 };
+                self.clk_rm(modrm, 2, 6, 2, 16);
             }
             4 => {
                 // MUL r/m16
@@ -2774,7 +2807,7 @@ impl NecCpu {
                 let ov = dx != 0;
                 self.cf = ov;
                 self.of = ov;
-                self.cycles_left -= 16;
+                self.clk_rm(modrm, 12, 16, 16, 16);
             }
             5 => {
                 // IMUL r/m16
@@ -2784,7 +2817,7 @@ impl NecCpu {
                 let ov = res != i32::from((res as u16) as i16);
                 self.cf = ov;
                 self.of = ov;
-                self.cycles_left -= 16;
+                self.clk_rm(modrm, 12, 16, 16, 16);
             }
             6 => {
                 // DIV r/m16
@@ -2806,7 +2839,7 @@ impl NecCpu {
                         self.set_dx(r as u16);
                     }
                 }
-                self.cycles_left -= 23;
+                self.clk_rm(modrm, 19, 23, 23, 23);
             }
             _ => {
                 // IDIV r/m16
@@ -2828,7 +2861,7 @@ impl NecCpu {
                         self.set_dx(r as i16 as u16);
                     }
                 }
-                self.cycles_left -= 28;
+                self.clk_rm(modrm, 24, 28, 28, 28);
             }
         }
     }

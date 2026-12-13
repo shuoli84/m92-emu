@@ -1,13 +1,26 @@
-//! Irem M92 ROM recognition, streaming ZIP loader, 4-plane GFX decoder,
+//! Irem M92 ROM recognition, declarative manifest loader (`m92-manifest/v1`),
+//! complete built-in 40-set M92 catalog, heuristic fallback, 4-plane GFX decoder,
 //! `M92C1` prepared cartridge cache codec, and open-source standalone demo board.
+//!
+//! Loading priority inside [`prepare_from_reader_with_manifest`]:
+//! 1. Direct self-describing `M92C1` binary cartridge (`.m92` or inside `.zip`).
+//! 2. External manifest JSON (host-supplied) or embedded `m92-manifest.json` / `manifest.json`.
+//! 3. Built-in 40-set Irem M92 catalog (CRC match first, then filename fallback for hacks/translations).
+//! 4. Filename + V35 decryption heuristic fallback for unlisted M92 `.zip` archives.
 
 use crate::decrypt::SoundDecryptKind;
+#[cfg(feature = "rom-loader")]
+use crate::manifest::{M92Manifest, ManifestRegion, sanitize_id_stem};
 use crate::M92Core;
 #[cfg(feature = "rom-loader")]
 use std::collections::HashMap;
 #[cfg(feature = "rom-loader")]
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
+
+const CACHE_MAGIC: &[u8; 8] = b"M92C1\0\0\0";
+const CACHE_VERSION_V1: u32 = 1;
+const CACHE_VERSION_V2: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct M92BoardConfig {
@@ -30,9 +43,45 @@ impl Default for M92BoardConfig {
     }
 }
 
+/// Data-driven title-screen thumbnail capture schedule (used by host frontends at mount time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewHint {
+    /// Optional post-test frame at which to pulse `SYS_COIN1` for 8 frames (skips long intro
+    /// cutscenes on games like *Hook* straight to the title logo).
+    pub coin_post_test_frame: Option<u32>,
+    /// Post-test frame at which to begin richness sampling.
+    pub sample_from_post_test: u32,
+    /// Post-test frame after which sampling may stop early if richness >= 48_000 (`0` = disabled).
+    pub early_stop_post_test: u32,
+    /// Maximum total preview frames to execute.
+    pub max_frames: u32,
+    /// Sampling interval in frames.
+    pub sample_step: u32,
+}
+
+impl PreviewHint {
+    pub const DEFAULT: Self = Self {
+        coin_post_test_frame: None,
+        sample_from_post_test: 540,
+        early_stop_post_test: 780,
+        max_frames: 1320,
+        sample_step: 30,
+    };
+}
+
+impl Default for PreviewHint {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone)]
 pub struct PreparedM92Cartridge {
     pub config: M92BoardConfig,
+    /// Optional custom 256-byte V35 sound CPU opcode decryption table (overrides `config.sound_decrypt`).
+    pub custom_sound_decrypt: Option<Arc<[u8; 256]>>,
+    /// Data-driven preview capture schedule carried from catalog or `manifest.json`.
+    pub preview_hint: PreviewHint,
     pub rom_hash: u64,
     pub default_id: String,
     pub default_name: String,
@@ -50,6 +99,7 @@ impl PreparedM92Cartridge {
         M92Core::new(self)
     }
 
+    /// Decodes a binary `M92C1` prepared cartridge (supports both v1 and v2 formats).
     pub fn decode(data: &[u8]) -> Result<Self, String> {
         let mut cur = 0usize;
         let read_exact = |cur: &mut usize, n: usize| -> Result<&[u8], String> {
@@ -62,11 +112,11 @@ impl PreparedM92Cartridge {
         };
 
         let magic = read_exact(&mut cur, 8)?;
-        if magic != b"M92C1\0\0\0" {
+        if magic != CACHE_MAGIC {
             return Err("无效的 M92C1 缓存头".into());
         }
         let ver = u32::from_le_bytes(read_exact(&mut cur, 4)?.try_into().unwrap());
-        if ver != 1 {
+        if ver != CACHE_VERSION_V1 && ver != CACHE_VERSION_V2 {
             return Err(format!("不支持的 M92C1 版本: {ver}"));
         }
         let flags = read_exact(&mut cur, 1)?[0];
@@ -95,6 +145,32 @@ impl PreparedM92Cartridge {
         let sprites_4bpp = read_sec(&mut cur)?;
         let samples_rom = read_sec(&mut cur)?;
 
+        let mut custom_sound_decrypt = None;
+        let mut preview_hint = PreviewHint::DEFAULT;
+        if ver >= CACHE_VERSION_V2 && cur < data.len() {
+            let has_custom = read_exact(&mut cur, 1)?[0] != 0;
+            if has_custom {
+                let tbl_bytes = read_exact(&mut cur, 256)?;
+                let mut arr = [0u8; 256];
+                arr.copy_from_slice(tbl_bytes);
+                custom_sound_decrypt = Some(Arc::new(arr));
+            }
+            if cur + 20 <= data.len() {
+                let coin_raw = u32::from_le_bytes(read_exact(&mut cur, 4)?.try_into().unwrap());
+                let sample_from = u32::from_le_bytes(read_exact(&mut cur, 4)?.try_into().unwrap());
+                let early_stop = u32::from_le_bytes(read_exact(&mut cur, 4)?.try_into().unwrap());
+                let max_frames = u32::from_le_bytes(read_exact(&mut cur, 4)?.try_into().unwrap());
+                let sample_step = u32::from_le_bytes(read_exact(&mut cur, 4)?.try_into().unwrap());
+                preview_hint = PreviewHint {
+                    coin_post_test_frame: (coin_raw != u32::MAX).then_some(coin_raw),
+                    sample_from_post_test: sample_from,
+                    early_stop_post_test: early_stop,
+                    max_frames: max_frames.max(60),
+                    sample_step: sample_step.max(1),
+                };
+            }
+        }
+
         Ok(Self {
             config: M92BoardConfig {
                 banked: (flags & 1) != 0,
@@ -103,6 +179,8 @@ impl PreparedM92Cartridge {
                 sound_decrypt: decrypt,
                 default_dsw,
             },
+            custom_sound_decrypt,
+            preview_hint,
             rom_hash,
             default_id,
             default_name,
@@ -122,17 +200,35 @@ impl PreparedM92Cartridge {
             | (u8::from(self.config.sprite_layout2) << 2)
     }
 
-    /// Serializes this cartridge into the binary `M92C1` prepared cache format.
+    /// Writes the trailing v2 metadata block (custom V35 decrypt table + preview hint).
+    pub fn encode_v2_trailer(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(280);
+        if let Some(ref tbl) = self.custom_sound_decrypt {
+            out.push(1);
+            out.extend_from_slice(tbl.as_ref());
+        } else {
+            out.push(0);
+        }
+        let coin_raw = self.preview_hint.coin_post_test_frame.unwrap_or(u32::MAX);
+        out.extend_from_slice(&coin_raw.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.sample_from_post_test.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.early_stop_post_test.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.max_frames.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.sample_step.to_le_bytes());
+        out
+    }
+
+    /// Serializes this cartridge into the self-describing binary `M92C1` v2 format (`.m92`).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            256 + self.main_rom.len()
+            512 + self.main_rom.len()
                 + self.sound_rom.len()
                 + self.tiles_4bpp.len()
                 + self.sprites_4bpp.len()
                 + self.samples_rom.len(),
         );
-        out.extend_from_slice(b"M92C1\0\0\0");
-        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(CACHE_MAGIC);
+        out.extend_from_slice(&CACHE_VERSION_V2.to_le_bytes());
         out.push(self.config_flags_byte());
         out.push(self.config.sound_decrypt as u8);
         out.extend_from_slice(&self.config.default_dsw.to_le_bytes());
@@ -156,312 +252,40 @@ impl PreparedM92Cartridge {
             out.extend_from_slice(&(sec.len() as u32).to_le_bytes());
             out.extend_from_slice(sec);
         }
+        out.extend_from_slice(&self.encode_v2_trailer());
         out
     }
 }
 
 #[cfg(feature = "rom-loader")]
-struct RomChunkSpec {
-    crc: u32,
-    names: &'static [&'static str],
-    offset: usize,
-    interleave_odd: Option<bool>, // None = flat, Some(false) = even bytes, Some(true) = odd bytes
+pub(crate) struct RomChunkSpec {
+    pub crc: u32,
+    pub names: &'static [&'static str],
+    pub offset: usize,
+    pub interleave_odd: Option<bool>, // None = flat, Some(false) = even bytes, Some(true) = odd bytes
 }
 
 #[cfg(feature = "rom-loader")]
-struct M92GameSpec {
+pub(crate) struct M92GameSpec {
     #[allow(dead_code)]
-    short_name: &'static str,
-    theme_id: &'static str,
-    display_name: &'static str,
-    label: &'static str,
-    description: &'static str,
-    config: M92BoardConfig,
-    main_size: usize,
-    sound_size: usize,
-    gfx1_size: usize,
-    gfx2_size: usize,
-    samples_size: usize,
-    main_chunks: &'static [RomChunkSpec],
-    sound_chunks: &'static [RomChunkSpec],
-    gfx1_chunks: &'static [RomChunkSpec],
-    gfx2_chunks: &'static [RomChunkSpec],
-    sample_chunks: &'static [RomChunkSpec],
+    pub short_name: &'static str,
+    pub theme_id: &'static str,
+    pub display_name: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub config: M92BoardConfig,
+    pub preview_hint: PreviewHint,
+    pub main_size: usize,
+    pub sound_size: usize,
+    pub gfx1_size: usize,
+    pub gfx2_size: usize,
+    pub samples_size: usize,
+    pub main_chunks: &'static [RomChunkSpec],
+    pub sound_chunks: &'static [RomChunkSpec],
+    pub gfx1_chunks: &'static [RomChunkSpec],
+    pub gfx2_chunks: &'static [RomChunkSpec],
+    pub sample_chunks: &'static [RomChunkSpec],
 }
-
-#[cfg(feature = "rom-loader")]
-static M92_GAMES: &[M92GameSpec] = &[
-    // Ninja Baseball Bat Man (World)
-    M92GameSpec {
-        short_name: "nbbatman",
-        theme_id: "m92-nbbatman",
-        display_name: "街机 · 忍者棒球",
-        label: "忍者棒球",
-        description: "Irem M92 街机卡带主题：《忍者棒球》（Ninja Baseball Bat Man，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 光栅卷轴与局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀(J+K)，I 连发攻击，5/Tab 投币，1/Enter 开始）",
-        config: M92BoardConfig {
-            banked: true,
-            vram_at_80000: false,
-            sprite_layout2: false,
-            sound_decrypt: SoundDecryptKind::Leagueman,
-            default_dsw: 0xFF9F,
-        },
-        main_size: 0x10_0000,
-        sound_size: 0x2_0000,
-        gfx1_size: 0x20_0000,
-        gfx2_size: 0x40_0000,
-        samples_size: 0x8_0000,
-        main_chunks: &[
-            RomChunkSpec { crc: 0x3D6D_70AE, names: &["a1_-l0-c.ic31", "3_l0.31"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x5C4A_1E3F, names: &["a1_-h0-c.ic34", "6_h0.34"], offset: 0x00000, interleave_odd: Some(true) },
-            RomChunkSpec { crc: 0x116D_9BCC, names: &["a1_-l1-.ic32", "a1-l1-.32"], offset: 0x80000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x3CE2_AAB5, names: &["a1_-h1-.ic33", "a1-h1-.33"], offset: 0x80000, interleave_odd: Some(true) },
-        ],
-        sound_chunks: &[
-            RomChunkSpec { crc: 0xB26D_54FC, names: &["a1_-sl0-.ic17", "a1-sl0-.17"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0xB7FA_E3E6, names: &["a1_-sh0-.ic14", "a1-sh0-.14"], offset: 0x00000, interleave_odd: Some(true) },
-        ],
-        gfx1_chunks: &[
-            RomChunkSpec { crc: 0x314A_0C6D, names: &["lh534k0c.ic9", "lh534k0c.9"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xDC31_675B, names: &["lh534k0e.ic10", "lh534k0e.10"], offset: 0x08_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xE15D_8BFB, names: &["lh534k0f.ic11", "lh534k0f.11"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x888D_71A3, names: &["lh534k0g.ic12", "lh534k0g.12"], offset: 0x18_0000, interleave_odd: None },
-        ],
-        gfx2_chunks: &[
-            RomChunkSpec { crc: 0x26CD_D224, names: &["lh538393.ic42", "lh538393.42"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x4BBE_94FA, names: &["lh538394.ic43", "lh538394.43"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x2A53_3B5E, names: &["lh538395.ic44", "lh538395.44"], offset: 0x20_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x863A_66FA, names: &["lh538396.ic45", "lh538396.45"], offset: 0x30_0000, interleave_odd: None },
-        ],
-        sample_chunks: &[
-            RomChunkSpec { crc: 0x735E_6380, names: &["lh534k0k.ic8", "lh534k0k.8"], offset: 0x00_0000, interleave_odd: None },
-        ],
-    },
-    // Ninja Baseball Bat Man (US)
-    M92GameSpec {
-        short_name: "nbbatmanu",
-        theme_id: "m92-nbbatman",
-        display_name: "街机 · 忍者棒球 (美版)",
-        label: "忍者棒球",
-        description: "Irem M92 街机卡带主题：《忍者棒球》（美版，纯 Rust NEC V33 + 加密 V35 + YM2151 FM + GA20 采样，WASD/方向移动，J 攻击，K 跳跃，L 必杀，5/Tab 投币，1/Enter 开始）",
-        config: M92BoardConfig {
-            banked: true,
-            vram_at_80000: false,
-            sprite_layout2: false,
-            sound_decrypt: SoundDecryptKind::Leagueman,
-            default_dsw: 0xFF9F,
-        },
-        main_size: 0x10_0000,
-        sound_size: 0x2_0000,
-        gfx1_size: 0x20_0000,
-        gfx2_size: 0x40_0000,
-        samples_size: 0x8_0000,
-        main_chunks: &[
-            RomChunkSpec { crc: 0x846D_7716, names: &["a1_-l0-a.ic31"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x24A9_B794, names: &["a1_-h0-a.ic34"], offset: 0x00000, interleave_odd: Some(true) },
-            RomChunkSpec { crc: 0x116D_9BCC, names: &["a1_-l1-.ic32", "a1-l1-.32"], offset: 0x80000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x3CE2_AAB5, names: &["a1_-h1-.ic33", "a1-h1-.33"], offset: 0x80000, interleave_odd: Some(true) },
-        ],
-        sound_chunks: &[
-            RomChunkSpec { crc: 0xB26D_54FC, names: &["a1_-sl0-.ic17", "a1-sl0-.17"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0xB7FA_E3E6, names: &["a1_-sh0-.ic14", "a1-sh0-.14"], offset: 0x00000, interleave_odd: Some(true) },
-        ],
-        gfx1_chunks: &[
-            RomChunkSpec { crc: 0x314A_0C6D, names: &["lh534k0c.ic9", "lh534k0c.9"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xDC31_675B, names: &["lh534k0e.ic10", "lh534k0e.10"], offset: 0x08_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xE15D_8BFB, names: &["lh534k0f.ic11", "lh534k0f.11"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x888D_71A3, names: &["lh534k0g.ic12", "lh534k0g.12"], offset: 0x18_0000, interleave_odd: None },
-        ],
-        gfx2_chunks: &[
-            RomChunkSpec { crc: 0x26CD_D224, names: &["lh538393.ic42", "lh538393.42"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x4BBE_94FA, names: &["lh538394.ic43", "lh538394.43"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x2A53_3B5E, names: &["lh538395.ic44", "lh538395.44"], offset: 0x20_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x863A_66FA, names: &["lh538396.ic45", "lh538396.45"], offset: 0x30_0000, interleave_odd: None },
-        ],
-        sample_chunks: &[
-            RomChunkSpec { crc: 0x735E_6380, names: &["lh534k0k.ic8", "lh534k0k.8"], offset: 0x00_0000, interleave_odd: None },
-        ],
-    },
-    // Yakyuu Kakutou League-Man (Japan)
-    M92GameSpec {
-        short_name: "leaguemn",
-        theme_id: "m92-leaguemn",
-        display_name: "街机 · 忍者棒球 (日版)",
-        label: "忍者棒球",
-        description: "Irem M92 街机卡带主题：《棒球格斗联盟》（忍者棒球日版，纯 Rust NEC V33 + 加密 V35 + YM2151 FM + GA20 采样，WASD/方向移动，J 攻击，K 跳跃，L 必杀，5/Tab 投币，1/Enter 开始）",
-        config: M92BoardConfig {
-            banked: true,
-            vram_at_80000: false,
-            sprite_layout2: false,
-            sound_decrypt: SoundDecryptKind::Leagueman,
-            default_dsw: 0xFF9F,
-        },
-        main_size: 0x10_0000,
-        sound_size: 0x2_0000,
-        gfx1_size: 0x20_0000,
-        gfx2_size: 0x40_0000,
-        samples_size: 0x8_0000,
-        main_chunks: &[
-            RomChunkSpec { crc: 0x1D06_2C82, names: &["a1_-l0-.ic31"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x47C5_4204, names: &["a1_-h0-.ic34"], offset: 0x00000, interleave_odd: Some(true) },
-            RomChunkSpec { crc: 0x116D_9BCC, names: &["a1_-l1-.ic32", "a1-l1-.32"], offset: 0x80000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x3CE2_AAB5, names: &["a1_-h1-.ic33", "a1-h1-.33"], offset: 0x80000, interleave_odd: Some(true) },
-        ],
-        sound_chunks: &[
-            RomChunkSpec { crc: 0xE9EC_BED2, names: &["a1_-sl0-a.ic17"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0xC4AE_F83A, names: &["a1_-sh0-a.ic14"], offset: 0x00000, interleave_odd: Some(true) },
-        ],
-        gfx1_chunks: &[
-            RomChunkSpec { crc: 0x314A_0C6D, names: &["lh534k0c.ic9", "lh534k0c.9"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xDC31_675B, names: &["lh534k0e.ic10", "lh534k0e.10"], offset: 0x08_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xE15D_8BFB, names: &["lh534k0f.ic11", "lh534k0f.11"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x888D_71A3, names: &["lh534k0g.ic12", "lh534k0g.12"], offset: 0x18_0000, interleave_odd: None },
-        ],
-        gfx2_chunks: &[
-            RomChunkSpec { crc: 0x26CD_D224, names: &["lh538393.ic42", "lh538393.42"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x4BBE_94FA, names: &["lh538394.ic43", "lh538394.43"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x2A53_3B5E, names: &["lh538395.ic44", "lh538395.44"], offset: 0x20_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x863A_66FA, names: &["lh538396.ic45", "lh538396.45"], offset: 0x30_0000, interleave_odd: None },
-        ],
-        sample_chunks: &[
-            RomChunkSpec { crc: 0x735E_6380, names: &["lh534k0k.ic8", "lh534k0k.8"], offset: 0x00_0000, interleave_odd: None },
-        ],
-    },
-    // Hook (World)
-    M92GameSpec {
-        short_name: "hook",
-        theme_id: "m92-hook",
-        display_name: "街机 · 铁钩船长",
-        label: "铁钩船长",
-        description: "Irem M92 街机卡带主题：《铁钩船长》（Hook World，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀(J+K)，I 连发攻击，5/Tab 投币，1/Enter 开始）",
-        config: M92BoardConfig {
-            banked: false,
-            vram_at_80000: false,
-            sprite_layout2: false,
-            sound_decrypt: SoundDecryptKind::Hook,
-            default_dsw: 0xFFBF,
-        },
-        main_size: 0x10_0000,
-        sound_size: 0x2_0000,
-        gfx1_size: 0x10_0000,
-        gfx2_size: 0x40_0000,
-        samples_size: 0x8_0000,
-        main_chunks: &[
-            RomChunkSpec { crc: 0x1456_7690, names: &["hook_-l0-d.ic38", "h-l0-d.3h"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x4018_9FF6, names: &["hook_-h0-d.ic25", "h-h0-d.3h"], offset: 0x00000, interleave_odd: Some(true) },
-            RomChunkSpec { crc: 0xF991_3731, names: &["hook_-l1-.ic37", "h-l1.rom"], offset: 0x80000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x264B_A1F0, names: &["hook_-h1-.ic24", "h-h1.rom"], offset: 0x80000, interleave_odd: Some(true) },
-        ],
-        sound_chunks: &[
-            RomChunkSpec { crc: 0x10FD_9676, names: &["hook_-sl0-.ic28", "h-sl0.rom"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x86A4_E56E, names: &["hook_-sh0-.ic27", "h-sh0.rom"], offset: 0x00000, interleave_odd: Some(true) },
-        ],
-        gfx1_chunks: &[
-            RomChunkSpec { crc: 0xDEC6_3DCF, names: &["hook_-c0-.ic4", "hook-c0.rom"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xE4EB_0B92, names: &["hook_-c1-.ic3", "hook-c1.rom"], offset: 0x04_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xA52B_320B, names: &["hook_-c2-.ic2", "hook-c2.rom"], offset: 0x08_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x7EF6_7731, names: &["hook_-c3-.ic1", "hook-c3.rom"], offset: 0x0C_0000, interleave_odd: None },
-        ],
-        gfx2_chunks: &[
-            RomChunkSpec { crc: 0xCCCE_AC30, names: &["hook_-000-.ic33", "hook-000.rom"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x8AC8_DA67, names: &["hook_-010-.ic34", "hook-010.rom"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x8847_AF9A, names: &["hook_-020-.ic35", "hook-020.rom"], offset: 0x20_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x239E_877E, names: &["hook_-030-.ic36", "hook-030.rom"], offset: 0x30_0000, interleave_odd: None },
-        ],
-        sample_chunks: &[
-            RomChunkSpec { crc: 0x88CD_0212, names: &["hook_-da-.ic11", "hook-da.rom"], offset: 0x00_0000, interleave_odd: None },
-        ],
-    },
-    // Hook (US)
-    M92GameSpec {
-        short_name: "hooku",
-        theme_id: "m92-hook",
-        display_name: "街机 · 铁钩船长 (美版)",
-        label: "铁钩船长",
-        description: "Irem M92 街机卡带主题：《铁钩船长》（Hook US，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀，5/Tab 投币，1/Enter 开始）",
-        config: M92BoardConfig {
-            banked: false,
-            vram_at_80000: false,
-            sprite_layout2: false,
-            sound_decrypt: SoundDecryptKind::Hook,
-            default_dsw: 0xFFBF,
-        },
-        main_size: 0x10_0000,
-        sound_size: 0x2_0000,
-        gfx1_size: 0x10_0000,
-        gfx2_size: 0x40_0000,
-        samples_size: 0x8_0000,
-        main_chunks: &[
-            RomChunkSpec { crc: 0x45E1_94FE, names: &["hook_-l0-c.ic38"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x84CC_239E, names: &["hook_-h0-c.ic25"], offset: 0x00000, interleave_odd: Some(true) },
-            RomChunkSpec { crc: 0xF991_3731, names: &["hook_-l1-.ic37", "h-l1.rom"], offset: 0x80000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x264B_A1F0, names: &["hook_-h1-.ic24", "h-h1.rom"], offset: 0x80000, interleave_odd: Some(true) },
-        ],
-        sound_chunks: &[
-            RomChunkSpec { crc: 0x10FD_9676, names: &["hook_-sl0-.ic28", "h-sl0.rom"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x86A4_E56E, names: &["hook_-sh0-.ic27", "h-sh0.rom"], offset: 0x00000, interleave_odd: Some(true) },
-        ],
-        gfx1_chunks: &[
-            RomChunkSpec { crc: 0xDEC6_3DCF, names: &["hook_-c0-.ic4", "hook-c0.rom"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xE4EB_0B92, names: &["hook_-c1-.ic3", "hook-c1.rom"], offset: 0x04_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xA52B_320B, names: &["hook_-c2-.ic2", "hook-c2.rom"], offset: 0x08_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x7EF6_7731, names: &["hook_-c3-.ic1", "hook-c3.rom"], offset: 0x0C_0000, interleave_odd: None },
-        ],
-        gfx2_chunks: &[
-            RomChunkSpec { crc: 0xCCCE_AC30, names: &["hook_-000-.ic33", "hook-000.rom"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x8AC8_DA67, names: &["hook_-010-.ic34", "hook-010.rom"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x8847_AF9A, names: &["hook_-020-.ic35", "hook-020.rom"], offset: 0x20_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x239E_877E, names: &["hook_-030-.ic36", "hook-030.rom"], offset: 0x30_0000, interleave_odd: None },
-        ],
-        sample_chunks: &[
-            RomChunkSpec { crc: 0x88CD_0212, names: &["hook_-da-.ic11", "hook-da.rom"], offset: 0x00_0000, interleave_odd: None },
-        ],
-    },
-    // Hook (Japan)
-    M92GameSpec {
-        short_name: "hookj",
-        theme_id: "m92-hook",
-        display_name: "街机 · 铁钩船长 (日版)",
-        label: "铁钩船长",
-        description: "Irem M92 街机卡带主题：《铁钩船长》（Hook Japan，纯 Rust NEC V33 + 加密 V35 + YM2151 FM 音乐 + GA20 采样语音 + 局域网双打，WASD/方向移动，J 攻击，K 跳跃，L 必杀，5/Tab 投币，1/Enter 开始）",
-        config: M92BoardConfig {
-            banked: false,
-            vram_at_80000: false,
-            sprite_layout2: false,
-            sound_decrypt: SoundDecryptKind::Hook,
-            default_dsw: 0xFFBF,
-        },
-        main_size: 0x10_0000,
-        sound_size: 0x2_0000,
-        gfx1_size: 0x10_0000,
-        gfx2_size: 0x40_0000,
-        samples_size: 0x8_0000,
-        main_chunks: &[
-            RomChunkSpec { crc: 0x7F74_33F2, names: &["hook_-l0-g.ic38"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x5964_C886, names: &["hook_-h0-g.ic25"], offset: 0x00000, interleave_odd: Some(true) },
-            RomChunkSpec { crc: 0xF991_3731, names: &["hook_-l1-.ic37", "h-l1.rom"], offset: 0x80000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0x264B_A1F0, names: &["hook_-h1-.ic24", "h-h1.rom"], offset: 0x80000, interleave_odd: Some(true) },
-        ],
-        sound_chunks: &[
-            RomChunkSpec { crc: 0x7637_1DEF, names: &["hook_-sl0-a.ic28"], offset: 0x00000, interleave_odd: Some(false) },
-            RomChunkSpec { crc: 0xBD3D_1F61, names: &["hook_-sh0-a.ic27"], offset: 0x00000, interleave_odd: Some(true) },
-        ],
-        gfx1_chunks: &[
-            RomChunkSpec { crc: 0xDEC6_3DCF, names: &["hook_-c0-.ic4", "hook-c0.rom"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xE4EB_0B92, names: &["hook_-c1-.ic3", "hook-c1.rom"], offset: 0x04_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0xA52B_320B, names: &["hook_-c2-.ic2", "hook-c2.rom"], offset: 0x08_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x7EF6_7731, names: &["hook_-c3-.ic1", "hook-c3.rom"], offset: 0x0C_0000, interleave_odd: None },
-        ],
-        gfx2_chunks: &[
-            RomChunkSpec { crc: 0xCCCE_AC30, names: &["hook_-000-.ic33", "hook-000.rom"], offset: 0x00_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x8AC8_DA67, names: &["hook_-010-.ic34", "hook-010.rom"], offset: 0x10_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x8847_AF9A, names: &["hook_-020-.ic35", "hook-020.rom"], offset: 0x20_0000, interleave_odd: None },
-            RomChunkSpec { crc: 0x239E_877E, names: &["hook_-030-.ic36", "hook-030.rom"], offset: 0x30_0000, interleave_odd: None },
-        ],
-        sample_chunks: &[
-            RomChunkSpec { crc: 0x88CD_0212, names: &["hook_-da-.ic11", "hook-da.rom"], offset: 0x00_0000, interleave_odd: None },
-        ],
-    },
-];
 
 #[cfg(feature = "rom-loader")]
 fn load_region(
@@ -473,9 +297,9 @@ fn load_region(
 ) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; total_size];
     for spec in specs {
-        let found = by_crc.get(&spec.crc).or_else(|| {
-            spec.names.iter().find_map(|&n| by_name.get(n))
-        });
+        let found = by_crc
+            .get(&spec.crc)
+            .or_else(|| spec.names.iter().find_map(|&n| by_name.get(n)));
         let Some(bytes) = found else {
             return Err(format!(
                 "缺少 M92 {region_label} ROM 分片 (CRC {:08x} / {})",
@@ -483,23 +307,80 @@ fn load_region(
                 spec.names.first().copied().unwrap_or("unknown")
             ));
         };
-        match spec.interleave_odd {
-            None => {
-                let end = (spec.offset + bytes.len()).min(buf.len());
-                buf[spec.offset..end].copy_from_slice(&bytes[..end - spec.offset]);
+        copy_chunk_into(&mut buf, bytes, spec.offset, spec.interleave_odd, 0, None);
+    }
+    Ok(buf)
+}
+
+#[cfg(feature = "rom-loader")]
+fn load_manifest_region(
+    by_crc: &HashMap<u32, Vec<u8>>,
+    by_name: &HashMap<String, Vec<u8>>,
+    region: &ManifestRegion,
+    region_label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; region.size];
+    for chunk in &region.chunks {
+        let found = chunk
+            .crc
+            .and_then(|c| by_crc.get(&c))
+            .or_else(|| chunk.names.iter().find_map(|n| by_name.get(n)));
+        let Some(bytes) = found else {
+            return Err(format!(
+                "manifest 缺少 M92 {region_label} ROM 分片 ({})",
+                chunk
+                    .names
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("crc-only")
+            ));
+        };
+        copy_chunk_into(
+            &mut buf,
+            bytes,
+            chunk.offset,
+            chunk.interleave_odd,
+            chunk.src_offset,
+            chunk.length,
+        );
+    }
+    Ok(buf)
+}
+
+#[cfg(feature = "rom-loader")]
+fn copy_chunk_into(
+    buf: &mut [u8],
+    bytes: &[u8],
+    offset: usize,
+    interleave_odd: Option<bool>,
+    src_offset: usize,
+    length: Option<usize>,
+) {
+    if src_offset >= bytes.len() {
+        return;
+    }
+    let slice = match length {
+        Some(len) => &bytes[src_offset..(src_offset + len).min(bytes.len())],
+        None => &bytes[src_offset..],
+    };
+    match interleave_odd {
+        None => {
+            if offset < buf.len() {
+                let end = (offset + slice.len()).min(buf.len());
+                buf[offset..end].copy_from_slice(&slice[..end - offset]);
             }
-            Some(is_odd) => {
-                let base = spec.offset + usize::from(is_odd);
-                for (i, &b) in bytes.iter().enumerate() {
-                    let pos = base + i * 2;
-                    if pos < buf.len() {
-                        buf[pos] = b;
-                    }
+        }
+        Some(is_odd) => {
+            // Accept both even base (0x00000) and MAME-style odd base (0x00001) with interleave=odd.
+            let base = (offset & !1) + usize::from(is_odd);
+            for (i, &b) in slice.iter().enumerate() {
+                let pos = base + i * 2;
+                if pos < buf.len() {
+                    buf[pos] = b;
                 }
             }
         }
     }
-    Ok(buf)
 }
 
 /// Lookup table expanding an 8-bit bitplane byte into 8 packed 4-bit nibbles (u32 LE),
@@ -599,74 +480,312 @@ fn fnv1a_64(slices: &[&[u8]]) -> u64 {
     h
 }
 
-/// Reads an Irem M92 `.zip` ROM from any `Read + Seek` stream (requires `rom-loader` feature).
+/// Reads an Irem M92 `.zip` ROM or self-describing `.m92` (`M92C1`) cartridge from any `Read + Seek` stream.
 #[cfg(feature = "rom-loader")]
 pub fn prepare_from_reader<R: Read + Seek>(
     reader: R,
-    _filename: &str,
+    filename: &str,
 ) -> Result<PreparedM92Cartridge, String> {
-    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("无法解析 ZIP 归档: {e}"))?;
+    prepare_from_reader_with_manifest(reader, filename, None)
+}
+
+/// Reads an Irem M92 `.zip` or `.m92` cartridge with an optional host-supplied `m92-manifest/v1` JSON string.
+///
+/// Allows dynamic distribution of new games, regional sets, translations, or hacks without
+/// recompiling the emulator binary.
+#[cfg(feature = "rom-loader")]
+pub fn prepare_from_reader_with_manifest<R: Read + Seek>(
+    mut reader: R,
+    filename: &str,
+    external_manifest_json: Option<&str>,
+) -> Result<PreparedM92Cartridge, String> {
+    // Layer 1: Direct self-describing `M92C1` binary cartridge (`.m92`).
+    let mut magic = [0u8; 8];
+    let head_ok = reader.read_exact(&mut magic).is_ok();
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("无法重置文件流位置: {e}"))?;
+    if head_ok && &magic == CACHE_MAGIC {
+        let mut all = Vec::new();
+        reader
+            .read_to_end(&mut all)
+            .map_err(|e| format!("读取 M92C1 卡带文件失败: {e}"))?;
+        return PreparedM92Cartridge::decode(&all);
+    }
+
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| format!("无法解析 ZIP / M92C1 归档: {e}"))?;
     let mut by_crc: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut embedded_manifest: Option<String> = None;
+    let mut embedded_m92c1: Option<Vec<u8>> = None;
 
     for idx in 0..archive.len() {
-        let mut entry = archive.by_index(idx).map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
-        if entry.is_dir() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
+        if entry.is_dir() || entry.size() > 24 * 1024 * 1024 {
             continue;
         }
-        if entry.size() > 8 * 1024 * 1024 {
-            continue;
-        }
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|e| format!("解压 ZIP 条目失败: {e}"))?;
-        let crc = crc32fast::hash(&buf);
         let base_name = entry
             .name()
             .rsplit('/')
             .next()
             .unwrap_or(entry.name())
             .to_ascii_lowercase();
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("解压 ZIP 条目失败: {e}"))?;
+
+        if (base_name.ends_with(".m92") || base_name.ends_with(".m92c1"))
+            && buf.starts_with(CACHE_MAGIC)
+        {
+            embedded_m92c1 = Some(buf);
+            continue;
+        }
+        if matches!(base_name.as_str(), "m92-manifest.json" | "manifest.json") {
+            if let Ok(text) = String::from_utf8(buf) {
+                embedded_manifest = Some(text);
+                continue;
+            }
+            continue;
+        }
+
+        let crc = crc32fast::hash(&buf);
         by_crc.entry(crc).or_insert_with(|| buf.clone());
         by_name.insert(base_name, buf);
     }
 
-    // Match against known M92 specs by counting CRC matches across main + gfx chunks.
-    let mut best_spec: Option<&M92GameSpec> = None;
+    // Layer 1b: Embedded `.m92` (`M92C1`) inside ZIP.
+    if let Some(raw_m92) = embedded_m92c1 {
+        return PreparedM92Cartridge::decode(&raw_m92);
+    }
+
+    // Layer 2: External or embedded declarative `m92-manifest/v1` JSON.
+    if let Some(json) = external_manifest_json.or(embedded_manifest.as_deref()) {
+        let manifest = M92Manifest::parse(json, filename)?;
+        return assemble_from_manifest(&manifest, &by_crc, &by_name);
+    }
+
+    // Layer 3: Built-in 40-set Irem M92 catalog (CRC match first, then filename fallback for hacks/translations).
+    if let Some(spec) = match_builtin_catalog(&by_crc, &by_name) {
+        let main_rom = load_region(&by_crc, &by_name, spec.main_size, spec.main_chunks, "maincpu")?;
+        let sound_rom = load_region(&by_crc, &by_name, spec.sound_size, spec.sound_chunks, "soundcpu")?;
+        let gfx1_raw = load_region(&by_crc, &by_name, spec.gfx1_size, spec.gfx1_chunks, "gfx1")?;
+        let gfx2_raw = load_region(&by_crc, &by_name, spec.gfx2_size, spec.gfx2_chunks, "gfx2")?;
+        let samples_rom = if spec.sample_chunks.is_empty() {
+            vec![0u8; spec.samples_size]
+        } else {
+            load_region(&by_crc, &by_name, spec.samples_size, spec.sample_chunks, "irem")?
+        };
+        let tiles_4bpp = decode_tiles_4bpp(&gfx1_raw);
+        let sprites_4bpp = decode_sprites_4bpp(&gfx2_raw, spec.config.sprite_layout2);
+        let rom_hash = fnv1a_64(&[&main_rom, &sound_rom, &samples_rom]);
+
+        return Ok(PreparedM92Cartridge {
+            config: spec.config,
+            custom_sound_decrypt: None,
+            preview_hint: spec.preview_hint,
+            rom_hash,
+            default_id: spec.theme_id.to_owned(),
+            default_name: spec.display_name.to_owned(),
+            default_label: spec.label.to_owned(),
+            default_desc: spec.description.to_owned(),
+            main_rom: Arc::from(main_rom),
+            sound_rom: Arc::from(sound_rom),
+            tiles_4bpp: Arc::from(tiles_4bpp),
+            sprites_4bpp: Arc::from(sprites_4bpp),
+            samples_rom: Arc::from(samples_rom),
+        });
+    }
+
+    // Layer 4: Heuristic filename + V35 decryption auto-loader for unlisted M92 `.zip` ROMs.
+    if let Some(cart) = try_heuristic_m92_zip(&by_name, filename) {
+        return Ok(cart);
+    }
+
+    Err(
+        "未能识别为 Irem M92 街机 ROM：内置 40 套原版表与启发式规则均未匹配；可在 ZIP 中附带 m92-manifest.json 或直接挂载 .m92 卡带文件"
+            .into(),
+    )
+}
+
+#[cfg(feature = "rom-loader")]
+fn assemble_from_manifest(
+    manifest: &M92Manifest,
+    by_crc: &HashMap<u32, Vec<u8>>,
+    by_name: &HashMap<String, Vec<u8>>,
+) -> Result<PreparedM92Cartridge, String> {
+    let main_rom = load_manifest_region(by_crc, by_name, &manifest.main, "main")?;
+    let sound_rom = load_manifest_region(by_crc, by_name, &manifest.sound, "sound")?;
+    let gfx1_raw = load_manifest_region(by_crc, by_name, &manifest.tiles, "tiles")?;
+    let gfx2_raw = load_manifest_region(by_crc, by_name, &manifest.sprites, "sprites")?;
+    let samples_rom = if manifest.samples.chunks.is_empty() {
+        vec![0u8; manifest.samples.size]
+    } else {
+        load_manifest_region(by_crc, by_name, &manifest.samples, "samples")?
+    };
+
+    let mut config = manifest.config;
+    if manifest.sound_decrypt_auto && manifest.custom_sound_decrypt.is_none() {
+        config.sound_decrypt = SoundDecryptKind::guess_for_rom(&sound_rom);
+    }
+
+    let tiles_4bpp = decode_tiles_4bpp(&gfx1_raw);
+    let sprites_4bpp = decode_sprites_4bpp(&gfx2_raw, config.sprite_layout2);
+    let rom_hash = fnv1a_64(&[&main_rom, &sound_rom, &samples_rom]);
+
+    Ok(PreparedM92Cartridge {
+        config,
+        custom_sound_decrypt: manifest.custom_sound_decrypt.clone(),
+        preview_hint: manifest.preview_hint,
+        rom_hash,
+        default_id: manifest.id.clone(),
+        default_name: manifest.name.clone(),
+        default_label: manifest.label.clone(),
+        default_desc: manifest.description.clone(),
+        main_rom: Arc::from(main_rom),
+        sound_rom: Arc::from(sound_rom),
+        tiles_4bpp: Arc::from(tiles_4bpp),
+        sprites_4bpp: Arc::from(sprites_4bpp),
+        samples_rom: Arc::from(samples_rom),
+    })
+}
+
+#[cfg(feature = "rom-loader")]
+fn match_builtin_catalog(
+    by_crc: &HashMap<u32, Vec<u8>>,
+    by_name: &HashMap<String, Vec<u8>>,
+) -> Option<&'static M92GameSpec> {
+    // Pass 1: CRC match (exact hardware dump).
+    let mut best_spec: Option<&'static M92GameSpec> = None;
     let mut best_hits = 0usize;
-    for spec in M92_GAMES {
-        let mut hits = 0usize;
-        for c in spec.main_chunks.iter().chain(spec.sound_chunks).chain(spec.gfx1_chunks) {
-            if by_crc.contains_key(&c.crc) {
-                hits += 1;
-            }
-        }
+    for spec in crate::catalog::M92_GAMES {
+        let hits = spec
+            .main_chunks
+            .iter()
+            .chain(spec.sound_chunks)
+            .chain(spec.gfx1_chunks)
+            .chain(spec.gfx2_chunks)
+            .filter(|c| by_crc.contains_key(&c.crc))
+            .count();
         if hits > best_hits {
             best_hits = hits;
             best_spec = Some(spec);
         }
     }
+    if best_hits >= 4 {
+        return best_spec;
+    }
 
-    let Some(spec) = best_spec.filter(|_| best_hits >= 4) else {
-        return Err("未能识别为受支持的 Irem M92 街机 ROM（支持 nbbatman / nbbatmanu / leaguemn）".into());
+    // Pass 2: Filename fallback (supports translated/hacked ROMs that preserve MAME chip names).
+    let mut best_name_spec: Option<&'static M92GameSpec> = None;
+    let mut best_name_hits = 0usize;
+    for spec in crate::catalog::M92_GAMES {
+        let hits = spec
+            .main_chunks
+            .iter()
+            .chain(spec.sound_chunks)
+            .chain(spec.gfx1_chunks)
+            .chain(spec.gfx2_chunks)
+            .filter(|c| c.names.iter().any(|&n| by_name.contains_key(n)))
+            .count();
+        if hits > best_name_hits {
+            best_name_hits = hits;
+            best_name_spec = Some(spec);
+        }
+    }
+    if best_name_hits >= 6 {
+        return best_name_spec;
+    }
+    None
+}
+
+/// Heuristic fallback for completely unlisted M92 ROM zips following standard Irem chip naming:
+/// `*-h0*`/`*-l0*`/`*-h1*`/`*-l1*` (main), `*-sh0*`/`*-sl0*` (sound), `*-c0..c3*` (tiles),
+/// `*-000..030*` (sprites), `*-da*` (GA20 samples).
+#[cfg(feature = "rom-loader")]
+fn try_heuristic_m92_zip(
+    by_name: &HashMap<String, Vec<u8>>,
+    filename: &str,
+) -> Option<PreparedM92Cartridge> {
+    let find_token = |tokens: &[&str], exclude: &[&str]| -> Option<&Vec<u8>> {
+        by_name.iter().find_map(|(name, data)| {
+            let ok = tokens.iter().any(|t| name.contains(t));
+            let bad = exclude.iter().any(|e| name.contains(e));
+            (ok && !bad).then_some(data)
+        })
     };
 
-    let main_rom = load_region(&by_crc, &by_name, spec.main_size, spec.main_chunks, "maincpu")?;
-    let sound_rom = load_region(&by_crc, &by_name, spec.sound_size, spec.sound_chunks, "soundcpu")?;
-    let gfx1_raw = load_region(&by_crc, &by_name, spec.gfx1_size, spec.gfx1_chunks, "gfx1")?;
-    let gfx2_raw = load_region(&by_crc, &by_name, spec.gfx2_size, spec.gfx2_chunks, "gfx2")?;
-    let samples_rom = load_region(&by_crc, &by_name, spec.samples_size, spec.sample_chunks, "irem")?;
+    let h0 = find_token(&["-h0", "_h0"], &["sh0"])?;
+    let l0 = find_token(&["-l0", "_l0"], &["sl0"])?;
+    let sh0 = find_token(&["-sh0", "_sh0", "sh0."], &[])?;
+    let sl0 = find_token(&["-sl0", "_sl0", "sl0."], &[])?;
+
+    let c0 = find_token(&["-c0", "_c0"], &[])?;
+    let c1 = find_token(&["-c1", "_c1"], &[])?;
+    let c2 = find_token(&["-c2", "_c2"], &[])?;
+    let c3 = find_token(&["-c3", "_c3"], &[])?;
+
+    let s0 = find_token(&["-000", "_000"], &[])?;
+    let s1 = find_token(&["-010", "_010"], &[])?;
+    let s2 = find_token(&["-020", "_020"], &[])?;
+    let s3 = find_token(&["-030", "_030"], &[])?;
+
+    let h1 = find_token(&["-h1", "_h1"], &["sh1"]);
+    let l1 = find_token(&["-l1", "_l1"], &["sl1"]);
+    let da = find_token(&["-da", "_da"], &[]);
+
+    let mut main_rom = vec![0u8; 0x10_0000];
+    copy_chunk_into(&mut main_rom, h0, 0x00_0000, Some(true), 0, None);
+    copy_chunk_into(&mut main_rom, l0, 0x00_0000, Some(false), 0, None);
+    let second_base = if h0.len() <= 0x2_0000 { 0x4_0000 } else { 0x8_0000 };
+    if let (Some(h1), Some(l1)) = (h1, l1) {
+        copy_chunk_into(&mut main_rom, h1, second_base, Some(true), 0, None);
+        copy_chunk_into(&mut main_rom, l1, second_base, Some(false), 0, None);
+    }
+
+    let mut sound_rom = vec![0u8; 0x2_0000];
+    copy_chunk_into(&mut sound_rom, sh0, 0, Some(true), 0, None);
+    copy_chunk_into(&mut sound_rom, sl0, 0, Some(false), 0, None);
+
+    let tile_plane = c0.len().max(c1.len()).max(c2.len()).max(c3.len());
+    let mut gfx1_raw = vec![0u8; tile_plane * 4];
+    for (i, p) in [c0, c1, c2, c3].iter().enumerate() {
+        copy_chunk_into(&mut gfx1_raw, p, i * tile_plane, None, 0, None);
+    }
+
+    let spr_plane = s0.len().max(s1.len()).max(s2.len()).max(s3.len());
+    let mut gfx2_raw = vec![0u8; spr_plane * 4];
+    for (i, p) in [s0, s1, s2, s3].iter().enumerate() {
+        copy_chunk_into(&mut gfx2_raw, p, i * spr_plane, None, 0, None);
+    }
+
+    let samples_rom = da.cloned().unwrap_or_else(|| vec![0u8; 0x2_0000]);
+    let banked = h1.is_some_and(|b| b.len() >= 0x4_0000) && second_base == 0x8_0000;
+    let sound_decrypt = SoundDecryptKind::guess_for_rom(&sound_rom);
 
     let tiles_4bpp = decode_tiles_4bpp(&gfx1_raw);
-    let sprites_4bpp = decode_sprites_4bpp(&gfx2_raw, spec.config.sprite_layout2);
+    let sprites_4bpp = decode_sprites_4bpp(&gfx2_raw, false);
     let rom_hash = fnv1a_64(&[&main_rom, &sound_rom, &samples_rom]);
+    let stem = sanitize_id_stem(filename);
 
-    Ok(PreparedM92Cartridge {
-        config: spec.config,
+    Some(PreparedM92Cartridge {
+        config: M92BoardConfig {
+            banked,
+            vram_at_80000: false,
+            sprite_layout2: false,
+            sound_decrypt,
+            default_dsw: 0xFFFF,
+        },
+        custom_sound_decrypt: None,
+        preview_hint: PreviewHint::DEFAULT,
         rom_hash,
-        default_id: spec.theme_id.to_owned(),
-        default_name: spec.display_name.to_owned(),
-        default_label: spec.label.to_owned(),
-        default_desc: spec.description.to_owned(),
+        default_id: format!("m92-{stem}"),
+        default_name: format!("街机 · {stem}"),
+        default_label: stem.to_ascii_uppercase(),
+        default_desc: format!("Irem M92 街机游戏（{stem}，由启发式识别自动加载）"),
         main_rom: Arc::from(main_rom),
         sound_rom: Arc::from(sound_rom),
         tiles_4bpp: Arc::from(tiles_4bpp),
@@ -682,10 +801,6 @@ pub fn build_demo_cartridge() -> PreparedM92Cartridge {
     // Reset vector at 0x7FFF0 -> JMP FAR 0000:0100
     main_rom[0x7FFF0..0x7FFF5].copy_from_slice(&[0xEA, 0x00, 0x01, 0x00, 0x00]);
 
-    // Tiny NEC V33 demo program at 0x00100:
-    // - Sets up 16-color palette at 0xF8800 (direct palette mode: dmacontrol[1] = 0x0003)
-    // - Fills VRAM PF3 (base 0) with a colorful checkered arcade test pattern
-    // - Enables PF3, disables PF1/PF2, scrolls smoothly every frame using a busy loop
     let mut code: Vec<u8> = Vec::new();
     // CLI; MOV SP, 0x1000; MOV AX, 0xE000; MOV SS, AX
     code.extend_from_slice(&[0xFA, 0xBC, 0x00, 0x10, 0xB8, 0x00, 0xE0, 0x8E, 0xD0]);
@@ -765,15 +880,135 @@ pub fn build_demo_cartridge() -> PreparedM92Cartridge {
             sound_decrypt: SoundDecryptKind::None,
             default_dsw: 0xFF9F,
         },
+        custom_sound_decrypt: None,
+        preview_hint: PreviewHint::DEFAULT,
         rom_hash: 0x4D39_3244_454D_4F01,
         default_id: "m92-arcade".into(),
         default_name: "街机 · Irem M92 模拟器".into(),
         default_label: "IREM M92".into(),
-        default_desc: "Irem M92 纯 Rust 通用街机模拟器引擎（支持挂载 .zip ROM 为独立主题，自带开源演示板）".into(),
+        default_desc: "Irem M92 纯 Rust 通用街机模拟器引擎（支持挂载 .zip / .m92 ROM 为独立主题，自带开源演示板）".into(),
         main_rom: Arc::from(main_rom),
         sound_rom: Arc::from(sound_rom),
         tiles_4bpp: Arc::from(tiles_4bpp),
         sprites_4bpp: Arc::from(sprites_4bpp),
         samples_rom: Arc::from(samples_rom),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m92c1_v2_roundtrips_custom_decrypt_and_preview_hint() {
+        let mut cart = build_demo_cartridge();
+        let mut custom = [0x90u8; 256];
+        custom[0x12] = 0xEA;
+        cart.custom_sound_decrypt = Some(Arc::new(custom));
+        cart.preview_hint = PreviewHint {
+            coin_post_test_frame: Some(45),
+            sample_from_post_test: 150,
+            early_stop_post_test: 0,
+            max_frames: 600,
+            sample_step: 15,
+        };
+        let encoded = cart.encode();
+        let decoded = PreparedM92Cartridge::decode(&encoded).unwrap();
+        assert_eq!(decoded.custom_sound_decrypt.as_ref().unwrap()[0x12], 0xEA);
+        assert_eq!(decoded.preview_hint, cart.preview_hint);
+        assert_eq!(decoded.default_id, cart.default_id);
+        assert_eq!(decoded.main_rom, cart.main_rom);
+    }
+
+    #[cfg(feature = "rom-loader")]
+    #[test]
+    fn prepares_direct_m92c1_and_embedded_manifest_zip_without_catalog() {
+        use std::io::{Cursor, Write};
+
+        // 1. Direct `.m92` (M92C1) loading without ZIP container.
+        let mut demo = build_demo_cartridge();
+        demo.default_id = "m92-direct-pkg".into();
+        let m92_bytes = demo.encode();
+        let loaded_direct =
+            prepare_from_reader(Cursor::new(m92_bytes), "custom.m92").unwrap();
+        assert_eq!(loaded_direct.default_id, "m92-direct-pkg");
+
+        // 2. Unlisted `.zip` with embedded `m92-manifest.json` (no built-in catalog match).
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let manifest = r#"{
+              "schema": "m92-manifest/v1",
+              "id": "m92-homebrew",
+              "name": "街机 · 开源自制卡带",
+              "label": "HOMEBREW",
+              "board": { "banked": false, "sound_decrypt": "none", "default_dsw": "0xFFFF" },
+              "preview": { "coin_post_test_frame": 25, "sample_from_post_test": 80, "early_stop_post_test": 0, "max_frames": 300, "sample_step": 10 },
+              "regions": {
+                "main": { "size": "0x80000", "chunks": [
+                  { "file": "prog_l.bin", "offset": "0x00000", "interleave": "even" },
+                  { "file": "prog_h.bin", "offset": "0x00001", "interleave": "odd" }
+                ]},
+                "sound": { "size": "0x20000", "chunks": [{ "file": "snd.bin", "offset": 0 }] },
+                "tiles": { "size": "0x1000", "chunks": [{ "file": "gfx1.bin", "offset": 0 }] },
+                "sprites": { "size": "0x1000", "chunks": [{ "file": "gfx2.bin", "offset": 0 }] },
+                "samples": { "size": "0x100", "chunks": [{ "file": "pcm.bin", "offset": 0 }] }
+              }
+            }"#;
+            zw.start_file("m92-manifest.json", opts).unwrap();
+            zw.write_all(manifest.as_bytes()).unwrap();
+            // Split demo main_rom into even/odd halves.
+            let even: Vec<u8> = demo.main_rom.iter().step_by(2).copied().collect();
+            let odd: Vec<u8> = demo.main_rom.iter().skip(1).step_by(2).copied().collect();
+            zw.start_file("prog_l.bin", opts).unwrap();
+            zw.write_all(&even).unwrap();
+            zw.start_file("prog_h.bin", opts).unwrap();
+            zw.write_all(&odd).unwrap();
+            zw.start_file("snd.bin", opts).unwrap();
+            zw.write_all(&vec![0xF4u8; 0x20000]).unwrap();
+            zw.start_file("gfx1.bin", opts).unwrap();
+            zw.write_all(&vec![0xAAu8; 0x1000]).unwrap();
+            zw.start_file("gfx2.bin", opts).unwrap();
+            zw.write_all(&vec![0x55u8; 0x1000]).unwrap();
+            zw.start_file("pcm.bin", opts).unwrap();
+            zw.write_all(&vec![0x00u8; 0x100]).unwrap();
+            zw.finish().unwrap();
+        }
+        zip_buf.set_position(0);
+        let cart = prepare_from_reader(zip_buf, "homebrew.zip").unwrap();
+        assert_eq!(cart.default_id, "m92-homebrew");
+        assert_eq!(cart.default_name, "街机 · 开源自制卡带");
+        assert_eq!(cart.preview_hint.coin_post_test_frame, Some(25));
+        assert_eq!(cart.main_rom, demo.main_rom);
+        // Boot the dynamically manifested cartridge on M92Core to confirm it runs cleanly!
+        let mut core = cart.into_core();
+        core.step_frame(false);
+        assert_eq!(core.debug_snapshot().unknown_main_ops, 0);
+    }
+
+    #[cfg(feature = "rom-loader")]
+    #[test]
+    fn heuristic_loader_guesses_v35_sound_decrypt_table() {
+        // Synthesize an encrypted Hook-table sound ROM with JMP FAR 0040:0405 at 0x1FFF0 and CLI at 0x805.
+        let tbl = SoundDecryptKind::Hook.table().unwrap();
+        let enc = |plain: u8| -> u8 { tbl.iter().position(|&v| v == plain).unwrap() as u8 };
+        let mut snd = vec![0xFFu8; 0x2_0000];
+        snd[0x1FFF0] = enc(0xEA);
+        snd[0x1FFF1] = 0x05;
+        snd[0x1FFF2] = 0x04;
+        snd[0x1FFF3] = 0x40;
+        snd[0x1FFF4] = 0x00;
+        let startup = [0xFA, 0xBC, 0x00, 0x10, 0xB8, 0x00, 0xE0, 0x8E, 0xC0, 0x26, 0xC6, 0x06];
+        for (i, &op) in startup.iter().enumerate() {
+            // Encrypt opcode bytes (approximate startup density).
+            if matches!(op, 0xFA | 0xBC | 0xB8 | 0x8E | 0x26 | 0xC6) {
+                snd[0x0805 + i] = enc(op);
+            } else {
+                snd[0x0805 + i] = op;
+            }
+        }
+        assert_eq!(SoundDecryptKind::guess_for_rom(&snd), SoundDecryptKind::Hook);
     }
 }

@@ -204,7 +204,7 @@ pub struct NecCpu {
     mode_state: bool,
 
     // Decryption table for V35 encrypted opcodes (when MF == 0).
-    decryption_table: Option<&'static [u8; 256]>,
+    decryption_table: Option<std::sync::Arc<[u8; 256]>>,
 
     // Execution state
     pub halted: bool,
@@ -269,7 +269,7 @@ pub struct NecCpu {
 }
 
 impl NecCpu {
-    pub fn new(variant: NecVariant, decryption_table: Option<&'static [u8; 256]>) -> Self {
+    pub fn new(variant: NecVariant, decryption_table: Option<&[u8; 256]>) -> Self {
         let mut cpu = Self {
             variant,
             internal_ram: [0; 256],
@@ -289,7 +289,7 @@ impl NecCpu {
             f1: false,
             mf: true,
             mode_state: true,
-            decryption_table,
+            decryption_table: decryption_table.map(|t| std::sync::Arc::new(*t)),
             halted: false,
             no_interrupt: false,
             in_reset: false,
@@ -760,7 +760,7 @@ impl NecCpu {
     fn fetch_op(&mut self, bus: &mut impl NecBus) -> u8 {
         let raw = self.fetch_u8(bus);
         if !self.mf
-            && let Some(table) = self.decryption_table
+            && let Some(ref table) = self.decryption_table
         {
             return table[raw as usize];
         }

@@ -7,15 +7,18 @@
 //! - Video: Nanao GA21/GA22/GA23 (`320 × 240`, 3 playfields + rowscroll + multi-tile sprites + 8192 xBGR555 palette)
 //! - Sound: Yamaha YM2151 (OPM) @ 3.579545 MHz + Nanao GA20 4-channel PCM @ 3.579545 MHz
 
+#[cfg(feature = "rom-loader")]
+mod catalog;
 pub mod decrypt;
 pub mod ga20;
+pub mod manifest;
 pub mod nec;
 pub mod pic8259;
 pub mod rom;
 pub mod video;
 pub mod ym2151;
 
-pub use rom::{M92BoardConfig, PreparedM92Cartridge};
+pub use rom::{M92BoardConfig, PreparedM92Cartridge, PreviewHint};
 pub use video::{SCREEN_H, SCREEN_W};
 
 use crate::ga20::IremGa20;
@@ -697,7 +700,10 @@ pub struct M92Core {
 
 impl M92Core {
     pub fn new(cart: PreparedM92Cartridge) -> Self {
-        let decrypt_table = cart.config.sound_decrypt.table();
+        let decrypt_table = cart
+            .custom_sound_decrypt
+            .as_deref()
+            .or_else(|| cart.config.sound_decrypt.table());
         let hw = M92Hardware::new(&cart);
         let main_cpu = NecCpu::new(NecVariant::V33, None);
         let sound_cpu = NecCpu::new(NecVariant::V35, decrypt_table);

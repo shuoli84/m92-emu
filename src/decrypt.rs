@@ -39,6 +39,134 @@ impl SoundDecryptKind {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "unencrypted" | "plain" => Some(Self::None),
+            "leagueman" | "leaguemn" | "nbbatman" | "nbbatmanu" => Some(Self::Leagueman),
+            "rtypeleo" | "rtypeleoj" => Some(Self::Rtypeleo),
+            "inthunt" | "inthuntu" | "kaiteids" | "inthuntk" => Some(Self::Inthunt),
+            "dynablaster" | "uccops" | "uccopsu" | "uccopsj" | "uccopsar" | "uccopsaru" => {
+                Some(Self::Dynablaster)
+            }
+            "hook" | "hooku" | "hookj" => Some(Self::Hook),
+            "gunforce" | "gunforceu" | "gunforcej" => Some(Self::Gunforce),
+            "bomberman" | "bmaster" | "crossbld" => Some(Self::Bomberman),
+            "lethalth" | "thndblst" | "gunforc2" | "geostorm" => Some(Self::Lethalth),
+            "mysticri" | "gunhohki" | "mysticrib" | "majtitl2a" => Some(Self::Mysticri),
+            "majtitl2" | "majtitl2b" | "majtitl2j" | "skingame" | "skingame2" => {
+                Some(Self::Majtitl2)
+            }
+            "psoldier" | "ssoldier" => Some(Self::Psoldier),
+            "dsoccr94" | "dsoccr94j" | "geostorma" => Some(Self::Dsoccr94),
+            _ => None,
+        }
+    }
+
+    pub const fn all_encrypted() -> [Self; 12] {
+        [
+            Self::Leagueman,
+            Self::Rtypeleo,
+            Self::Inthunt,
+            Self::Dynablaster,
+            Self::Hook,
+            Self::Gunforce,
+            Self::Bomberman,
+            Self::Lethalth,
+            Self::Mysticri,
+            Self::Majtitl2,
+            Self::Psoldier,
+            Self::Dsoccr94,
+        ]
+    }
+
+    /// Heuristically identifies the V35 sound CPU opcode decryption table by checking
+    /// whether the reset vector at `0x1FFF0` decodes to a valid far jump (`0xEA`) and
+    /// scoring the startup opcode and interrupt vector entry points.
+    pub fn guess_for_rom(sound_rom: &[u8]) -> Self {
+        if sound_rom.len() < 0x1FFF5 {
+            return Self::None;
+        }
+        let reset_op = sound_rom[0x1FFF0];
+        let off = u16::from_le_bytes([sound_rom[0x1FFF1], sound_rom[0x1FFF2]]);
+        let seg = u16::from_le_bytes([sound_rom[0x1FFF3], sound_rom[0x1FFF4]]);
+        let target = (((usize::from(seg) << 4) + usize::from(off)) & 0x1_FFFF) % sound_rom.len();
+
+        // Check unencrypted ROM first.
+        if reset_op == 0xEA
+            && matches!(sound_rom[target], 0xFA | 0xBC | 0xB8 | 0x8E | 0xEB | 0xE9)
+        {
+            return Self::None;
+        }
+
+        // Collect unique interrupt vector entry points from 0x00000..0x00080.
+        let mut isr_targets = Vec::new();
+        for vec in 0..32usize {
+            let base = vec * 4;
+            if base + 4 > sound_rom.len() {
+                break;
+            }
+            let v_off = u16::from_le_bytes([sound_rom[base], sound_rom[base + 1]]);
+            let v_seg = u16::from_le_bytes([sound_rom[base + 2], sound_rom[base + 3]]);
+            if (v_seg == 0x0000 || v_seg == 0x0040) && (v_off != 0 || v_seg != 0) {
+                let lin = ((usize::from(v_seg) << 4) + usize::from(v_off)) & 0x1_FFFF;
+                if lin < sound_rom.len() && !isr_targets.contains(&lin) {
+                    isr_targets.push(lin);
+                }
+            }
+        }
+
+        let mut best_kind = Self::None;
+        let mut best_score = 0i32;
+
+        for kind in Self::all_encrypted() {
+            let Some(tbl) = kind.table() else { continue };
+            let dec_reset = tbl[reset_op as usize];
+            if dec_reset != 0xEA && dec_reset != 0xE9 {
+                continue;
+            }
+            let mut score = if dec_reset == 0xEA { 100 } else { 50 };
+            // First opcode at reset target is strongly constrained (CLI / MOV SP / MOV AX / JMP).
+            let first = tbl[sound_rom[target] as usize];
+            score += match first {
+                0xFA => 200,
+                0xBC | 0xB8 | 0xBA | 0xB9 | 0x33 | 0x8E | 0xEB | 0xE9 => 120,
+                0x90 => -200,
+                _ => 20,
+            };
+            // Score every unique ISR entry point from the interrupt vector table.
+            for &isr in &isr_targets {
+                let op = tbl[sound_rom[isr] as usize];
+                score += match op {
+                    0x60 | 0x50 | 0x1E | 0x06 | 0xFA | 0xCF | 0xEB | 0xE9 => 40,
+                    0x90 => -40,
+                    _ => 5,
+                };
+            }
+            // Score non-padding startup bytes near reset target.
+            let end = (target + 32).min(sound_rom.len());
+            for &raw in &sound_rom[target..end] {
+                if raw == 0xFF || raw == 0x00 {
+                    continue;
+                }
+                let d = tbl[raw as usize];
+                if d != 0x90 {
+                    score += 4;
+                    if matches!(
+                        d,
+                        0xFA | 0xFB | 0xBC | 0xB8 | 0x8E | 0xC6 | 0xC7 | 0x26 | 0xE8 | 0xCF
+                    ) {
+                        score += 6;
+                    }
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_kind = kind;
+            }
+        }
+        best_kind
+    }
+
     pub fn table(self) -> Option<&'static [u8; 256]> {
         match self {
             Self::None => None,

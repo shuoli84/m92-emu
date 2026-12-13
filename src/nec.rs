@@ -66,6 +66,14 @@ pub trait NecBus {
     fn is_volatile_read(&self, _addr: u32) -> bool {
         false
     }
+
+    /// Returns `true` if `addr` is plain, side-effect-free scratch RAM (never VRAM, MMIO,
+    /// ROM, or SFRs), allowing cycle-exact acceleration of RAM-counter idle loops such as
+    /// `INC WORD [rng]; TEST [vblank_flag], 0xFFFF; JZ`.
+    #[inline(always)]
+    fn is_plain_ram(&self, _addr: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -246,6 +254,12 @@ pub struct NecCpu {
     spin_branch_pc: u32,
     spin_regs: [u8; 24],
     spin_flags: u16,
+    spin_prev_cycles: i32,
+    spin_inc_addr: u32,
+    spin_inc_is_word: bool,
+    spin_inc_count: u8,
+    spin_inc_flags_live: bool,
+    spin_inc_confirmed: bool,
     /// Total cycles executed (diagnostics).
     pub total_cycles: u64,
     /// Diagnostic counter for unknown opcodes.
@@ -313,6 +327,12 @@ impl NecCpu {
             spin_branch_pc: u32::MAX,
             spin_regs: [0; 24],
             spin_flags: 0,
+            spin_prev_cycles: 0,
+            spin_inc_addr: u32::MAX,
+            spin_inc_is_word: false,
+            spin_inc_count: 0,
+            spin_inc_flags_live: false,
+            spin_inc_confirmed: false,
             total_cycles: 0,
             unknown_opcodes: 0,
             spin_skipped_cycles: 0,
@@ -633,6 +653,12 @@ impl NecCpu {
     #[inline]
     fn read_mem_u8(&mut self, bus: &mut impl NecBus, addr: u32) -> u8 {
         let a = addr & 0xF_FFFF;
+        if self.spin_inc_addr != u32::MAX {
+            let end = self.spin_inc_addr + u32::from(self.spin_inc_is_word);
+            if a >= self.spin_inc_addr && a <= end {
+                self.spin_dirty = true;
+            }
+        }
         if self.is_v35_internal(a) {
             let off = (a & 0x1FF) as u16;
             if off >= 0x100 {
@@ -659,6 +685,13 @@ impl NecCpu {
     #[inline]
     fn read_mem_u16(&mut self, bus: &mut impl NecBus, addr: u32) -> u16 {
         let a = addr & 0xF_FFFF;
+        if self.spin_inc_addr != u32::MAX {
+            let end = self.spin_inc_addr + u32::from(self.spin_inc_is_word);
+            let a_hi = a.wrapping_add(1) & 0xF_FFFF;
+            if (a >= self.spin_inc_addr && a <= end) || (a_hi >= self.spin_inc_addr && a_hi <= end) {
+                self.spin_dirty = true;
+            }
+        }
         if self.variant == NecVariant::V35 {
             if (a & 1) == 0 && !self.is_v35_internal(a) && a != 0xFFFFE {
                 self.spin_dirty |= bus.is_volatile_read(a);
@@ -1021,8 +1054,7 @@ impl NecCpu {
     // ---- Interrupt handling ----
 
     fn take_interrupt(&mut self, bus: &mut impl NecBus, vector: u8, force_mf: Option<bool>) {
-        self.spin_dirty = true;
-        self.spin_branch_pc = u32::MAX;
+        self.reset_spin_state();
         let flags = self.compress_flags();
         self.push(bus, flags);
         self.tf = false;
@@ -1246,7 +1278,11 @@ impl NecCpu {
 
     #[inline]
     fn alu_u8(&mut self, op: u8, dst: u8, src: u8) -> u8 {
-        match op & 7 {
+        let alu = op & 7;
+        if alu != 2 && alu != 3 {
+            self.spin_inc_flags_live = false;
+        }
+        match alu {
             0 => {
                 // ADD
                 let res = u16::from(dst) + u16::from(src);
@@ -1321,7 +1357,11 @@ impl NecCpu {
 
     #[inline]
     fn alu_u16(&mut self, op: u8, dst: u16, src: u16) -> u16 {
-        match op & 7 {
+        let alu = op & 7;
+        if alu != 2 && alu != 3 {
+            self.spin_inc_flags_live = false;
+        }
+        match alu {
             0 => {
                 let res = u32::from(dst) + u32::from(src);
                 let r = res as u16;
@@ -1491,22 +1531,37 @@ impl NecCpu {
         val
     }
 
+    #[inline(always)]
+    fn reset_spin_state(&mut self) {
+        self.spin_dirty = true;
+        self.spin_branch_pc = u32::MAX;
+        self.spin_inc_addr = u32::MAX;
+        self.spin_inc_is_word = false;
+        self.spin_inc_count = 0;
+        self.spin_inc_flags_live = false;
+        self.spin_inc_confirmed = false;
+    }
+
     /// Hardware-accurate idle spin-wait accelerator.
     ///
-    /// Invoked on taken backward branches (`disp < 0`). If the CPU returns to the
-    /// exact same `(CS, branch_end_ip)` with bit-for-bit identical registers and
-    /// flags, and performed ZERO memory writes, ZERO port I/O, ZERO volatile
-    /// MMIO/SFR reads, and ZERO interrupts since the previous visit, the loop is
-    /// provably a deterministic side-effect-free busy-wait that can only exit via
-    /// an external interrupt or V35 internal timer expiry.
+    /// Invoked on taken backward branches (`disp < 0`). Supports two provably exact
+    /// interrupt-driven busy-wait classes:
+    /// 1. Side-effect-free polling loops (zero memory writes, zero port I/O, zero volatile
+    ///    MMIO/SFR reads, identical registers and flags).
+    /// 2. Idle loops that additionally execute a single plain-RAM `INC [addr]` free-running
+    ///    PRNG/counter (e.g. Irem M92 *Hook*: `INC WORD [0x10]; TEST WORD [0x12], 0xFFFF; JZ`),
+    ///    provided `addr` is never read elsewhere in the loop, is outside the loop code range,
+    ///    and its ALU flags are unconditionally overwritten before any flag consumer. In this
+    ///    mode the RAM counter is fast-forwarded by the exact number of skipped iterations so
+    ///    both cycle counts and memory state remain bit-for-bit identical to unaccelerated execution.
     #[inline]
-    fn on_backward_branch(&mut self, branch_end_ip: u16) {
+    fn on_backward_branch(&mut self, bus: &mut impl NecBus, branch_end_ip: u16) {
         if !self.if_flag || self.no_interrupt || self.tf || (self.pending_irq & self.unmasked_irq) != 0 {
-            self.spin_dirty = true;
-            self.spin_branch_pc = u32::MAX;
+            self.reset_spin_state();
             return;
         }
-        let branch_pc = (u32::from(self.sreg(SEG_CS)) << 16) | u32::from(branch_end_ip);
+        let cs = self.sreg(SEG_CS);
+        let branch_pc = (u32::from(cs) << 16) | u32::from(branch_end_ip);
         let base = self.bank_base() + 8;
         let flags = self.compress_flags();
         if !self.spin_dirty
@@ -1514,38 +1569,91 @@ impl NecCpu {
             && flags == self.spin_flags
             && self.internal_ram[base..base + 24] == self.spin_regs
         {
-            if self.cycles_left > 0 {
-                let mut burn = self.cycles_left;
-                if self.variant == NecVariant::V35 {
-                    let pck = i64::from(self.pck).max(1);
-                    let cur_used = i64::from(self.step_start_cycles - self.cycles_left).max(0) * pck;
-                    let mut min_cyc = i64::from(burn);
-                    for i in 0..4 {
-                        if self.timer_active[i] {
-                            let rem = self.timer_clocks[i] - cur_used;
-                            let c = if rem <= 0 {
-                                0
-                            } else {
-                                (rem + pck - 1) / pck
-                            };
-                            if c < min_cyc {
-                                min_cyc = c;
-                            }
-                        }
+            if self.spin_inc_addr == u32::MAX {
+                if self.cycles_left > 0 {
+                    let burn = self.compute_spin_burn(self.cycles_left);
+                    if burn > 0 {
+                        self.cycles_left -= burn;
+                        self.spin_skipped_cycles = self.spin_skipped_cycles.wrapping_add(burn as u64);
                     }
-                    burn = (min_cyc as i32).max(0);
                 }
-                if burn > 0 {
-                    self.cycles_left -= burn;
-                    self.spin_skipped_cycles = self.spin_skipped_cycles.wrapping_add(burn as u64);
-                }
+                return;
             }
-            return;
+            // Single plain-RAM INC [addr] idle loop verification.
+            let loop_lo = ((u32::from(cs) << 4) + u32::from(self.ip)) & 0xF_FFFF;
+            let loop_hi = ((u32::from(cs) << 4) + u32::from(branch_end_ip)) & 0xF_FFFF;
+            let inc_end = self.spin_inc_addr + u32::from(self.spin_inc_is_word);
+            let overlaps_code = if loop_lo <= loop_hi {
+                self.spin_inc_addr <= loop_hi && inc_end >= loop_lo
+            } else {
+                true
+            };
+            if self.spin_inc_count == 1 && !self.spin_inc_flags_live && !overlaps_code {
+                if !self.spin_inc_confirmed {
+                    // Arm pass 2 so any reads BEFORE the INC are verified against `spin_inc_addr`.
+                    self.spin_inc_confirmed = true;
+                    self.spin_inc_count = 0;
+                    self.spin_prev_cycles = self.cycles_left;
+                    return;
+                }
+                let loop_cycles = self.spin_prev_cycles - self.cycles_left;
+                if loop_cycles > 0 && self.cycles_left >= loop_cycles {
+                    let burn = self.compute_spin_burn(self.cycles_left);
+                    let iters = burn / loop_cycles;
+                    if iters > 0 {
+                        let actual_burn = iters * loop_cycles;
+                        if self.spin_inc_is_word {
+                            let cur = bus.read_word(self.spin_inc_addr);
+                            bus.write_word(self.spin_inc_addr, cur.wrapping_add(iters as u16));
+                        } else {
+                            let cur = bus.read_byte(self.spin_inc_addr);
+                            bus.write_byte(self.spin_inc_addr, cur.wrapping_add(iters as u8));
+                        }
+                        self.cycles_left -= actual_burn;
+                        self.spin_skipped_cycles =
+                            self.spin_skipped_cycles.wrapping_add(actual_burn as u64);
+                    }
+                }
+                self.spin_inc_count = 0;
+                self.spin_prev_cycles = self.cycles_left;
+                return;
+            }
         }
         self.spin_dirty = false;
         self.spin_branch_pc = branch_pc;
         self.spin_regs.copy_from_slice(&self.internal_ram[base..base + 24]);
         self.spin_flags = flags;
+        self.spin_prev_cycles = self.cycles_left;
+        self.spin_inc_addr = u32::MAX;
+        self.spin_inc_is_word = false;
+        self.spin_inc_count = 0;
+        self.spin_inc_flags_live = false;
+        self.spin_inc_confirmed = false;
+    }
+
+    #[inline]
+    fn compute_spin_burn(&self, max_burn: i32) -> i32 {
+        let mut burn = max_burn;
+        if self.variant == NecVariant::V35 {
+            let pck = i64::from(self.pck).max(1);
+            let cur_used = i64::from(self.step_start_cycles - self.cycles_left).max(0) * pck;
+            let mut min_cyc = i64::from(burn);
+            for i in 0..4 {
+                if self.timer_active[i] {
+                    let rem = self.timer_clocks[i] - cur_used;
+                    let c = if rem <= 0 {
+                        0
+                    } else {
+                        (rem + pck - 1) / pck
+                    };
+                    if c < min_cyc {
+                        min_cyc = c;
+                    }
+                }
+            }
+            burn = (min_cyc as i32).max(0);
+        }
+        burn
     }
 
     // ---- Main execution entry point ----
@@ -1558,8 +1666,7 @@ impl NecCpu {
         }
         self.cycles_left += cycles;
         let start_left = self.cycles_left;
-        self.spin_dirty = true;
-        self.spin_branch_pc = u32::MAX;
+        self.reset_spin_state();
 
         while self.cycles_left > 0 {
             if self.halted {
@@ -1883,6 +1990,9 @@ impl NecCpu {
 
             // DAA / DAS / AAA / AAS
             0x27 => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 let mut al = self.al();
                 if self.af || (al & 0x0F) > 9 {
                     let tmp = u16::from(al) + 6;
@@ -1901,6 +2011,9 @@ impl NecCpu {
                 self.cycles_left -= 3;
             }
             0x2F => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 let mut al = self.al();
                 if self.af || (al & 0x0F) > 9 {
                     let tmp = u16::from(al).wrapping_sub(6);
@@ -1919,6 +2032,9 @@ impl NecCpu {
                 self.cycles_left -= 3;
             }
             0x37 => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 let mut al = self.al();
                 if self.af || (al & 0x0F) > 9 {
                     al = al.wrapping_add(6);
@@ -1933,6 +2049,9 @@ impl NecCpu {
                 self.cycles_left -= 4;
             }
             0x3F => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 let mut al = self.al();
                 if self.af || (al & 0x0F) > 9 {
                     al = al.wrapping_sub(6);
@@ -2077,6 +2196,9 @@ impl NecCpu {
 
             // Conditional short jumps
             0x70..=0x7F => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 let disp_i8 = self.fetch_u8(bus) as i8;
                 let branch_end_ip = self.ip;
                 let take = match op & 0x0F {
@@ -2101,7 +2223,7 @@ impl NecCpu {
                     self.ip = self.ip.wrapping_add(disp_i8 as i16 as u16);
                     self.clk(3, 8);
                     if disp_i8 < 0 {
-                        self.on_backward_branch(branch_end_ip);
+                        self.on_backward_branch(bus, branch_end_ip);
                     }
                 } else {
                     self.clk(1, 3);
@@ -2306,6 +2428,9 @@ impl NecCpu {
                 self.clk(1, 2);
             }
             0x9F => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 let f = (self.compress_flags() & 0x00FF) as u8;
                 self.set_ah(f);
                 self.clk(1, 2);
@@ -2492,6 +2617,9 @@ impl NecCpu {
                 self.clk(16, 24);
             }
             0xCE => {
+                if self.spin_inc_flags_live {
+                    self.spin_dirty = true;
+                }
                 if self.of {
                     self.take_interrupt(bus, VEC_BRKV, None);
                     self.clk(18, 26);
@@ -2625,7 +2753,7 @@ impl NecCpu {
                     self.ip = self.ip.wrapping_add(disp_i8 as i16 as u16);
                     self.clk(5, 8);
                     if disp_i8 < 0 {
-                        self.on_backward_branch(branch_end_ip);
+                        self.on_backward_branch(bus, branch_end_ip);
                     }
                 } else {
                     self.clk(2, 4);
@@ -2670,7 +2798,7 @@ impl NecCpu {
                 self.ip = self.ip.wrapping_add(rel);
                 self.clk(4, 8);
                 if (rel as i16) < 0 {
-                    self.on_backward_branch(branch_end_ip);
+                    self.on_backward_branch(bus, branch_end_ip);
                 }
             }
             0xEA => {
@@ -2686,7 +2814,7 @@ impl NecCpu {
                 self.ip = self.ip.wrapping_add(rel_i8 as i16 as u16);
                 self.clk(4, 6);
                 if rel_i8 < 0 {
-                    self.on_backward_branch(branch_end_ip);
+                    self.on_backward_branch(bus, branch_end_ip);
                 }
             }
             0xEC => {
@@ -2735,38 +2863,104 @@ impl NecCpu {
             0xFD => { self.df = true; self.cycles_left -= 2; }
             0xFE => {
                 let modrm = self.fetch_u8(bus);
-                let (val, ea) = self.get_rm_u8(bus, modrm);
-                match (modrm >> 3) & 7 {
-                    0 => {
-                        let res = val.wrapping_add(1);
-                        self.of = val == 0x7F;
-                        self.af = ((val ^ 1 ^ res) & 0x10) != 0;
-                        self.set_szp_u8(res);
-                        self.put_rm_u8(bus, modrm, ea, res);
+                let op = (modrm >> 3) & 7;
+                if op == 0 && modrm < 0xC0 {
+                    let (_, _, ea) = self.decode_ea(bus, modrm);
+                    let a = ea & 0xF_FFFF;
+                    let plain_byte =
+                        !self.spin_dirty && !self.is_v35_internal(a) && bus.is_plain_ram(a);
+                    let tracked = plain_byte
+                        && (self.spin_inc_addr == u32::MAX
+                            || (self.spin_inc_addr == a
+                                && !self.spin_inc_is_word
+                                && self.spin_inc_count == 0));
+                    let val = if tracked {
+                        bus.read_byte(a)
+                    } else {
+                        self.read_mem_u8(bus, ea)
+                    };
+                    let res = val.wrapping_add(1);
+                    self.of = val == 0x7F;
+                    self.af = ((val ^ 1 ^ res) & 0x10) != 0;
+                    self.set_szp_u8(res);
+                    if tracked {
+                        self.spin_inc_addr = a;
+                        self.spin_inc_is_word = false;
+                        self.spin_inc_count = 1;
+                        self.spin_inc_flags_live = true;
+                        bus.write_byte(a, res);
+                    } else {
+                        self.write_mem_u8(bus, ea, res);
                     }
-                    1 => {
-                        let res = val.wrapping_sub(1);
-                        self.of = val == 0x80;
-                        self.af = ((val ^ 1 ^ res) & 0x10) != 0;
-                        self.set_szp_u8(res);
-                        self.put_rm_u8(bus, modrm, ea, res);
-                    }
-                    _ => {
-                        self.unknown_opcodes = self.unknown_opcodes.saturating_add(1);
+                } else {
+                    let (val, ea) = self.get_rm_u8(bus, modrm);
+                    match op {
+                        0 => {
+                            let res = val.wrapping_add(1);
+                            self.of = val == 0x7F;
+                            self.af = ((val ^ 1 ^ res) & 0x10) != 0;
+                            self.set_szp_u8(res);
+                            self.set_breg(modrm & 7, res);
+                        }
+                        1 => {
+                            let res = val.wrapping_sub(1);
+                            self.of = val == 0x80;
+                            self.af = ((val ^ 1 ^ res) & 0x10) != 0;
+                            self.set_szp_u8(res);
+                            self.put_rm_u8(bus, modrm, ea, res);
+                        }
+                        _ => {
+                            self.unknown_opcodes = self.unknown_opcodes.saturating_add(1);
+                        }
                     }
                 }
                 self.clk_rm(modrm, 1, 6, 2, 7);
             }
             0xFF => {
                 let modrm = self.fetch_u8(bus);
+                let op = (modrm >> 3) & 7;
+                if op == 0 && modrm < 0xC0 {
+                    let (_, _, ea) = self.decode_ea(bus, modrm);
+                    let a = ea & 0xF_FFFF;
+                    let plain_word = !self.spin_dirty
+                        && !self.is_v35_internal(a)
+                        && a < 0xF_FFFF
+                        && bus.is_plain_ram(a)
+                        && bus.is_plain_ram(a + 1);
+                    let tracked = plain_word
+                        && (self.spin_inc_addr == u32::MAX
+                            || (self.spin_inc_addr == a
+                                && self.spin_inc_is_word
+                                && self.spin_inc_count == 0));
+                    let val = if tracked {
+                        bus.read_word(a)
+                    } else {
+                        self.read_mem_u16(bus, ea)
+                    };
+                    let res = val.wrapping_add(1);
+                    self.of = val == 0x7FFF;
+                    self.af = ((val ^ 1 ^ res) & 0x10) != 0;
+                    self.set_szp_u16(res);
+                    if tracked {
+                        self.spin_inc_addr = a;
+                        self.spin_inc_is_word = true;
+                        self.spin_inc_count = 1;
+                        self.spin_inc_flags_live = true;
+                        bus.write_word(a, res);
+                    } else {
+                        self.write_mem_u16(bus, ea, res);
+                    }
+                    self.clk_rm(modrm, 1, 6, 2, 7);
+                    return;
+                }
                 let (val, ea) = self.get_rm_u16(bus, modrm);
-                match (modrm >> 3) & 7 {
+                match op {
                     0 => {
                         let res = val.wrapping_add(1);
                         self.of = val == 0x7FFF;
                         self.af = ((val ^ 1 ^ res) & 0x10) != 0;
                         self.set_szp_u16(res);
-                        self.put_rm_u16(bus, modrm, ea, res);
+                        self.set_wreg(modrm & 7, res);
                         self.clk_rm(modrm, 1, 6, 2, 7);
                     }
                     1 => {
@@ -3377,6 +3571,9 @@ mod tests {
         fn ack_irq(&mut self) -> u8 {
             self.irq_vec
         }
+        fn is_plain_ram(&self, addr: u32) -> bool {
+            (addr & 0xF_FFFF) >= 0x0200 && (addr & 0xF_FFFF) < 0x1000
+        }
     }
 
     #[test]
@@ -3527,5 +3724,107 @@ mod tests {
         let mut cpu = NecCpu::new(NecVariant::V33, None);
         cpu.run_cycles(&mut bus, 500);
         assert_eq!(cpu.spin_skipped_cycles, 0, "port polling must never be spin-skipped");
+    }
+
+    #[test]
+    fn spin_wait_accelerates_ram_counter_idle_loop_bit_exact() {
+        // Mirrors Irem M92 Hook's VBlank idle loop at 0x055b2:
+        //   wait_vbl:
+        //     INC WORD PTR [0x0310]
+        //     TEST WORD PTR [0x0312], 0xFFFF
+        //     JZ wait_vbl
+        // Verify fast-forward preserves exact RAM counter value and cycle count,
+        // and never mis-skips flag-dependent or counter-compared loops.
+        let mut bus_fast = FlatBus::new();
+        let mut bus_ref = FlatBus::new();
+        for bus in [&mut bus_fast, &mut bus_ref] {
+            bus.mem[0xFFFF0..0xFFFF5].copy_from_slice(&[0xEA, 0x00, 0x01, 0x00, 0x00]);
+            bus.mem[0x20 * 4..0x20 * 4 + 4].copy_from_slice(&[0x00, 0x02, 0x00, 0x00]);
+            let prog = [
+                0xBC, 0x00, 0x10,                         // MOV SP, 0x1000
+                0xFB,                                     // STI
+                0xFF, 0x06, 0x10, 0x03,                   // INC WORD PTR [0x0310]
+                0xF7, 0x06, 0x12, 0x03, 0xFF, 0xFF,       // TEST WORD PTR [0x0312], 0xFFFF
+                0x74, 0xF4,                               // JZ -12 (wait_vbl)
+                0xB0, 0x5A,                               // MOV AL, 0x5A
+                0xF4,                                     // HLT
+            ];
+            bus.mem[0x0100..0x0100 + prog.len()].copy_from_slice(&prog);
+            let isr = [
+                0xC7, 0x06, 0x12, 0x03, 0x01, 0x00,       // MOV WORD PTR [0x0312], 1
+                0xCF,                                     // IRET
+            ];
+            bus.mem[0x0200..0x0200 + isr.len()].copy_from_slice(&isr);
+        }
+
+        let mut cpu_fast = NecCpu::new(NecVariant::V33, None);
+        let used_fast = cpu_fast.run_cycles(&mut bus_fast, 2000);
+        assert!(
+            cpu_fast.spin_skipped_cycles > 1500,
+            "expected RAM-counter spin-skip, got {}",
+            cpu_fast.spin_skipped_cycles
+        );
+
+        // Run a reference CPU with plain-RAM disabled by stepping 1 cycle at a time.
+        let mut cpu_ref = NecCpu::new(NecVariant::V33, None);
+        let mut used_ref = 0i32;
+        while used_ref < 2000 {
+            used_ref += cpu_ref.run_cycles(&mut bus_ref, 1);
+        }
+        assert_eq!(cpu_ref.spin_skipped_cycles, 0);
+        assert_eq!(used_fast, used_ref, "exact cycle budget must match");
+        assert_eq!(
+            u16::from_le_bytes([bus_fast.mem[0x0310], bus_fast.mem[0x0311]]),
+            u16::from_le_bytes([bus_ref.mem[0x0310], bus_ref.mem[0x0311]]),
+            "RAM PRNG counter must match bit-for-bit"
+        );
+        assert_eq!(cpu_fast.pc(), cpu_ref.pc());
+
+        // Trigger IRQ -> both wake up and reach HLT with AL == 0x5A.
+        cpu_fast.set_irq_line(true);
+        cpu_fast.run_cycles(&mut bus_fast, 200);
+        assert!(cpu_fast.halted);
+        assert_eq!(cpu_fast.al(), 0x5A);
+    }
+
+    #[test]
+    fn spin_wait_does_not_skip_flag_or_counter_dependent_ram_inc() {
+        // Case 1: INC WORD [0x0310]; JZ exit; TEST [0x0312], 0xFFFF; JZ loop
+        // Must NEVER skip because JZ exit observes INC's ZF!
+        let mut bus1 = FlatBus::new();
+        bus1.mem[0xFFFF0..0xFFFF5].copy_from_slice(&[0xEA, 0x00, 0x01, 0x00, 0x00]);
+        bus1.mem[0x0310..0x0312].copy_from_slice(&0xFFF0u16.to_le_bytes());
+        let prog1 = [
+            0xFB,                                     // STI
+            0xFF, 0x06, 0x10, 0x03,                   // INC WORD PTR [0x0310]
+            0x74, 0x08,                               // JZ exit (+8)
+            0xF7, 0x06, 0x12, 0x03, 0xFF, 0xFF,       // TEST WORD PTR [0x0312], 0xFFFF
+            0x74, 0xF2,                               // JZ loop (-14)
+            0xF4,                                     // exit: HLT
+        ];
+        bus1.mem[0x0100..0x0100 + prog1.len()].copy_from_slice(&prog1);
+        let mut cpu1 = NecCpu::new(NecVariant::V33, None);
+        cpu1.run_cycles(&mut bus1, 2000);
+        assert_eq!(cpu1.spin_skipped_cycles, 0);
+        assert!(cpu1.halted, "must exit on counter wraparound");
+        assert_eq!(u16::from_le_bytes([bus1.mem[0x0310], bus1.mem[0x0311]]), 0);
+
+        // Case 2: INC WORD [0x0310]; CMP WORD [0x0310], 20; JNZ loop
+        // Must NEVER skip because CMP reads the incremented RAM address!
+        let mut bus2 = FlatBus::new();
+        bus2.mem[0xFFFF0..0xFFFF5].copy_from_slice(&[0xEA, 0x00, 0x01, 0x00, 0x00]);
+        let prog2 = [
+            0xFB,                                     // STI
+            0xFF, 0x06, 0x10, 0x03,                   // INC WORD PTR [0x0310]
+            0x83, 0x3E, 0x10, 0x03, 0x14,             // CMP WORD PTR [0x0310], 20
+            0x75, 0xF5,                               // JNZ loop (-11)
+            0xF4,                                     // HLT
+        ];
+        bus2.mem[0x0100..0x0100 + prog2.len()].copy_from_slice(&prog2);
+        let mut cpu2 = NecCpu::new(NecVariant::V33, None);
+        cpu2.run_cycles(&mut bus2, 2000);
+        assert_eq!(cpu2.spin_skipped_cycles, 0);
+        assert!(cpu2.halted);
+        assert_eq!(u16::from_le_bytes([bus2.mem[0x0310], bus2.mem[0x0311]]), 20);
     }
 }

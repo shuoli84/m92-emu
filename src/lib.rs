@@ -494,6 +494,12 @@ impl<'a> NecBus for MainBus<'a> {
         let a = addr & 0xF_FFFF;
         (0xF_0000..0xF_FFF0).contains(&a)
     }
+
+    #[inline(always)]
+    fn is_plain_ram(&self, addr: u32) -> bool {
+        let a = addr & 0xF_FFFF;
+        (0xE_0000..=0xE_FFFF).contains(&a)
+    }
 }
 
 struct SoundBus<'a> {
@@ -581,6 +587,12 @@ impl<'a> NecBus for SoundBus<'a> {
     fn is_volatile_read(&self, addr: u32) -> bool {
         let a = addr & 0xF_FFFF;
         (0xA_4000..0xF_0000).contains(&a)
+    }
+
+    #[inline(always)]
+    fn is_plain_ram(&self, addr: u32) -> bool {
+        let a = addr & 0xF_FFFF;
+        (0xA_0000..=0xA_3FFF).contains(&a)
     }
 }
 
